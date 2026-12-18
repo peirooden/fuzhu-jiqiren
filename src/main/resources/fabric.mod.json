@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "autobridge_special",
+  "version": "${version}",
+  "name": "全能辅助机器人",
+  "description": "全能辅助机器人：自动搭路、寻路与地图辅助。手持方块按住方向键即可自动瞄准并放置，视角与实体朝向分离，搭路时仍是正常第一人称视野。",
+  "authors": [
+    "peirooden"
+  ],
+  "license": "GPL-3.0-only",
+  "icon": "assets/autobridge/icon.png",
+  "environment": "client",
+  "mixins": [
+    "autobridge_special.mixins.json",
+    "confluxmap.mixins.json"
+  ],
+  "accessWidener": "confluxmap.accesswidener",
+  "breaks": {
+    "confluxmap": "*"
+  },
+  "entrypoints": {
+    "client": [
+      "com.autobridge.AutoBridgeClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

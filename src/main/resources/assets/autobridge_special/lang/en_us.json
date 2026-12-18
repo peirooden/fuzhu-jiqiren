@@ -1,0 +1,10 @@
+{
+  "category.autobridge.pathing": "Omni Assist Bot Pathing",
+  "category.autobridge.ai": "Omni Assist Bot AI Control",
+  "key.autobridge.panel": "Open pathing panel",
+  "key.autobridge.goto_crosshair": "Go to crosshair target",
+  "key.autobridge.stop": "Stop pathing",
+  "key.autobridge.follow_crosshair": "Follow crosshair entity",
+  "key.autobridge.free_camera": "Free camera target picker",
+  "key.autobridge.toggle_ai": "Pause/resume AI control"
+}

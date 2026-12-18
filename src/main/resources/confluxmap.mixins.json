@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "package": "cn.net.rms.confluxmap.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "VanillaLayeredBiomeSourceAccessor",
+    "WorldChunkMixin"
+  ],
+  "client": [
+    "AgeableMobEntityRendererAccessor",
+    "PufferfishEntityRendererAccessor",
+    "TropicalFishEntityRendererAccessor",
+    "ClientChunkManagerMixin",
+    "ClientPlayNetworkHandlerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

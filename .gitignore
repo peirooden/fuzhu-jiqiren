@@ -1,0 +1,34 @@
+# ---- Gradle / 构建产物 ----
+.gradle/
+build/
+out/
+
+# ---- 开发环境运行目录（含日志、配置、下载的依赖）----
+run/
+
+# ---- 日志 ----
+*.log
+
+# ---- IDE ----
+.idea/
+*.iml
+.vscode/
+*.ipr
+*.iws
+
+# ---- 第三方 mod jar，一律不入库 ----
+*.jar
+# 但 Gradle wrapper 必须保留，否则别人 clone 下来没法构建
+!gradle/wrapper/gradle-wrapper.jar
+
+# ---- 本机工具数据，绝不入库 ----
+.dsh-meow/
+.dsh/
+
+# ---- 第三方上游仓库副本（ConfluxMap 原始 checkout），本地参考用，不参与构建 ----
+conflux-map-0.1.20/
+conflux-map-*.zip
+
+# ---- 大体积素材（演示图 5MB，不进仓库）----
+*.png
+!src/main/resources/**/*.png

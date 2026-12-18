@@ -1,0 +1,21 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.autobridge.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "CameraMixin",
+    "ClientPlayerEntityMixin",
+    "EntityAccessor",
+    "GameRendererMixin",
+    "HeldItemRendererMixin",
+    "KeyBindingAccessor",
+    "LivingEntityRendererMixin",
+    "MinecraftClientMixin",
+    "MouseMixin",
+    "PlayerEntityClipMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

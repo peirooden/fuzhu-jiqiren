@@ -1,0 +1,10 @@
+{
+  "category.autobridge.pathing": "全能辅助机器人 寻路",
+  "category.autobridge.ai": "全能辅助机器人 AI 控制",
+  "key.autobridge.panel": "打开寻路面板",
+  "key.autobridge.goto_crosshair": "前往准星目标",
+  "key.autobridge.stop": "停止寻路",
+  "key.autobridge.follow_crosshair": "跟随准星实体",
+  "key.autobridge.free_camera": "自由相机选点",
+  "key.autobridge.toggle_ai": "暂停/恢复 AI 控制"
+}
