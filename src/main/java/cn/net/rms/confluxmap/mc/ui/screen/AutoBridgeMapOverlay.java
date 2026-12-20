@@ -6,6 +6,7 @@ import com.autobridge.config.PathingConfig;
 import com.autobridge.path.model.Goal;
 import com.autobridge.path.model.GoalBlock;
 import com.autobridge.path.model.GoalNear;
+import com.autobridge.map.MapMarkerRegistry;
 import com.autobridge.path.PathController;
 import com.google.gson.JsonObject;
 import java.util.ArrayList;
@@ -77,6 +78,138 @@ final class AutoBridgeMapOverlay {
         if (!rects.isEmpty()) {
             GuiShapes.fillRects(draw.matrices(), rects);
         }
+    }
+
+    /** 绘制当前维度的扩展标记（带名称标签）；标签自动避让重叠，鼠标悬停的标记优先显示标签。 */
+    static void drawMapMarkers(
+        final GuiDraw draw,
+        final TextRenderer font,
+        final int width,
+        final int height,
+        final double centerX,
+        final double centerZ,
+        final double scale,
+        final double mouseX,
+        final double mouseY,
+        final String dimension
+    ) {
+        if (font == null || dimension == null || width <= 0 || height <= 0
+            || !(scale > 0.0) || !Double.isFinite(scale)) {
+            return;
+        }
+        final List<GuiShapes.ColoredRect> rects = new ArrayList<>();
+        final List<ChestLabel> labels = new ArrayList<>();
+        final List<int[]> occupied = new ArrayList<>();
+        for (final MapMarkerRegistry.Marker marker : MapMarkerRegistry.markers(dimension)) {
+            final double px = width / 2.0 + (marker.blockX() + 0.5 - centerX) / scale;
+            final double py = height / 2.0 + (marker.blockZ() + 0.5 - centerZ) / scale;
+            if (px < -10.0 || px > width + 10.0 || py < -10.0 || py > height + 10.0) {
+                continue;
+            }
+            final int ix = (int) Math.round(px);
+            final int iy = (int) Math.round(py);
+            final boolean highlighted = marker.highlighted();
+            final int outline = highlighted ? 0xFF3A2464 : 0xFF2B2B33;
+            final int body = highlighted ? 0xFFF4B860 : 0xFFA8A39B;
+            final int band = highlighted ? 0xFF8A4E16 : 0xFF666159;
+            final int latch = highlighted ? 0xFF8B5CF6 : 0xFFD8D4CC;
+            addRect(rects, new GuiShapes.ColoredRect(ix - 5, iy - 4, 11, 9, outline));
+            addRect(rects, new GuiShapes.ColoredRect(ix - 4, iy - 3, 9, 7, body));
+            addRect(rects, new GuiShapes.ColoredRect(ix - 4, iy - 1, 9, 1, band));
+            addRect(rects, new GuiShapes.ColoredRect(ix - 1, iy - 1, 2, 2, latch));
+            occupied.add(new int[]{ix - 5, iy - 4, ix + 6, iy + 5});
+            final String text = marker.label() == null ? "" : marker.label();
+            final int textWidth = text.isEmpty() ? 0 : font.getWidth(text);
+            final boolean hovered = Math.abs(mouseX - px) <= 9.0 && Math.abs(mouseY - py) <= 9.0;
+            final boolean onLabel = !text.isEmpty()
+                && mouseX >= px + 5.0 && mouseX <= px + 12.0 + textWidth
+                && mouseY >= py - 7.0 && mouseY <= py + 8.0;
+            labels.add(new ChestLabel(text, ix, iy, hovered || onLabel));
+        }
+        if (!rects.isEmpty()) {
+            GuiShapes.fillRects(draw.matrices(), rects);
+        }
+        final List<ChestLabel> chosen = new ArrayList<>();
+        for (int pass = 0; pass < 2; pass++) {
+            final boolean hoveredPass = pass == 1;
+            for (final ChestLabel label : labels) {
+                if (label.text().isEmpty() || label.hovered() != hoveredPass) {
+                    continue;
+                }
+                final int textWidth = font.getWidth(label.text());
+                final int labelX = label.x() + 8;
+                final int labelY = label.y() - 5;
+                final int[] box = {
+                    labelX - 2, labelY - 1,
+                    labelX + textWidth + 3, labelY + font.fontHeight + 2
+                };
+                if (!hoveredPass) {
+                    if (box[0] < 0 || box[2] > width || box[1] < 0 || box[3] > height
+                        || intersectsAny(box, occupied)) {
+                        continue;
+                    }
+                    occupied.add(box);
+                }
+                chosen.add(label);
+            }
+        }
+        for (final ChestLabel label : chosen) {
+            final int textWidth = font.getWidth(label.text());
+            final int labelX = label.x() + 8;
+            final int labelY = label.y() - 5;
+            draw.fillPopup(labelX - 2, labelY - 1, labelX + textWidth + 3, labelY + font.fontHeight + 2, 0xB0101018);
+            draw.drawTextWithShadow(font, label.text(), labelX, labelY, 0xFFFFFFFF);
+        }
+    }
+
+    private static boolean intersectsAny(final int[] box, final List<int[]> occupied) {
+        for (final int[] other : occupied) {
+            if (box[0] < other[2] && box[2] > other[0] && box[1] < other[3] && box[3] > other[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record ChestLabel(String text, int x, int y, boolean hovered) {
+    }
+
+    static MapMarkerRegistry.Marker mapMarkerAt(
+        final TextRenderer font,
+        final double mouseX,
+        final double mouseY,
+        final int width,
+        final int height,
+        final double centerX,
+        final double centerZ,
+        final double scale,
+        final String dimension
+    ) {
+        if (dimension == null || !(scale > 0.0) || !Double.isFinite(scale)) {
+            return null;
+        }
+        MapMarkerRegistry.Marker best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        for (final MapMarkerRegistry.Marker marker : MapMarkerRegistry.markers(dimension)) {
+            final double px = width / 2.0 + (marker.blockX() + 0.5 - centerX) / scale;
+            final double py = height / 2.0 + (marker.blockZ() + 0.5 - centerZ) / scale;
+            final double dx = mouseX - px;
+            final double dy = mouseY - py;
+            final boolean onMarker = Math.abs(dx) <= 8.0 && Math.abs(dy) <= 8.0;
+            final String text = marker.label() == null ? "" : marker.label();
+            final int textWidth = font == null ? 0 : font.getWidth(text);
+            final boolean onLabel = font != null
+                && mouseX >= px + 6.0 && mouseX <= px + 12.0 + textWidth
+                && mouseY >= py - 7.0 && mouseY <= py + 8.0;
+            if (onMarker || onLabel) {
+                final double distance = dx * dx + dy * dy;
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = marker;
+                }
+            }
+        }
+        return best;
     }
 
     /** Appends a clipped thick screen-space line segment as overlapping small rects. */

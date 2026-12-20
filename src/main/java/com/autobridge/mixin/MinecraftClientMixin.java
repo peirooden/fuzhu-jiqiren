@@ -1,5 +1,6 @@
 package com.autobridge.mixin;
 
+import com.autobridge.core.BlockBreaker;
 import com.autobridge.core.FreeCamera;
 import net.minecraft.client.MinecraftClient;
 import org.spongepowered.asm.mixin.Mixin;
@@ -30,7 +31,7 @@ public class MinecraftClientMixin {
 
     @Inject(method = "handleBlockBreaking", at = @At("HEAD"), cancellable = true)
     private void autobridge$blockBreaking(boolean breaking, CallbackInfo ci) {
-        if (FreeCamera.isActive()) {
+        if (FreeCamera.isActive() || BlockBreaker.isControllingBreak()) {
             ci.cancel();
         }
     }

@@ -5,9 +5,11 @@ import java.util.List;
 
 import com.autobridge.AutoBridgeClient;
 import com.autobridge.config.PathingConfig;
+import com.autobridge.core.BlockBreaker;
 import com.autobridge.core.BridgeAim;
 import com.autobridge.core.BridgeValidator;
 import com.autobridge.core.InputArbiter;
+import com.autobridge.core.LedgeClamp;
 import com.autobridge.core.SmoothAim;
 import com.autobridge.core.VanillaInteraction;
 import com.autobridge.map.ConfluxMapIntegration;
@@ -28,6 +30,7 @@ import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
 import com.autobridge.path.model.ActionCosts;
@@ -58,8 +61,8 @@ public final class PathExecutor {
 
     // ---------------------------------------------------------------- 超时
 
-    private static final int BREAK_TIMEOUT_TICKS = 400;
     private static final int PLACE_TIMEOUT_TICKS = 160;
+    private static final int BREAK_OUT_OF_REACH_GRACE_TICKS = 20;
 
     // ---------------------------------------------------------------- 游泳参数（对齐 Baritone Movement）
 
@@ -131,7 +134,27 @@ public final class PathExecutor {
      * 不会再出现下一 tick 已经离地而没按跳的情况。
      */
     private static final double PARKOUR_TAKEOFF_ALONG = 0.45D;
-    private static final double PARKOUR_WALK_TAKEOFF_ALONG = 0.20D;
+    private static final double PARKOUR_WALK_TAKEOFF_ALONG = 0.35D;
+
+    /**
+     * 跑酷起跳允许的最大朝向误差（度）。
+     *
+     * <p>原版疾跑跳在起跳瞬间会沿实体 yaw 方向额外加 0.2 水平初速（{@code LivingEntity.jump()}）。
+     * 朝向没对准跳跃方向时这份加成会跑到侧面甚至反方向，三格空档直接掉下去。
+     * 所以起跳前必须先把 yaw 对准落点中心；接近边缘仍未对准时先停在边缘等视角到位。
+     */
+    private static final float PARKOUR_TAKEOFF_YAW_TOLERANCE = 15.0F;
+
+    /** 接近起跳边缘但朝向还没对准时，沿向超过该值就停止前进等待视角到位，避免走出边缘。 */
+    private static final double PARKOUR_RUNUP_HOLD_ALONG = 0.15D;
+
+    /**
+     * 疾跑跳能跨过的最大间隙格数（与搜索层 {@code PurePathSearch.SPRINT_JUMP_MAX_GAP} 一致）。
+     *
+     * <p>注意「间隙」与「落点距离 jumpDist」差 1：间隙 3 格 ⇔ jumpDist 4。
+     * 执行层所有关于间隙的判断都必须做这个换算，否则会把普通疾跑跳误判成极限跳。
+     */
+    private static final int SPRINT_JUMP_MAX_GAP = 3;
 
     /** 一次前瞻重算的最小间隔（毫秒）：{@link MovementLookahead#REPLAN_COOLDOWN_TICKS} tick。 */
     private static final long LOOKAHEAD_REPLAN_COOLDOWN_MILLIS = MovementLookahead.REPLAN_COOLDOWN_TICKS * 50L;
@@ -143,6 +166,9 @@ public final class PathExecutor {
     private final SprintPlanner sprintPlanner = new SprintPlanner();
 
     private final MovementLookahead lookahead = new MovementLookahead();
+
+    /** 与挖矿/补给共用的 Baritone 风格破坏器。 */
+    private final BlockBreaker breaker = new BlockBreaker();
 
     /** 通过原版按键放置后，下一 tick 确认并通知地图/缓存的方块坐标。 */
     private BlockPos pendingPlaceNotify;
@@ -166,15 +192,25 @@ public final class PathExecutor {
         if (path == null || path.isEmpty()) {
             releaseJump(client);
             InputArbiter.clearMovement();
+            LedgeClamp.setActive(false);
             return;
         }
-        BlockPos playerPos = player.getBlockPos();
         World world = client.world;
+        BlockPos playerPos = MoveGeometry.pathPos(world, player);
+
+        // 每 tick 统一复位边缘钳制：只有「走向边缘放置」那一步会重新打开它。
+        //
+        // clipAtLedge() 为 true 时原版会压低玩家在方块边缘附近的移动速度。
+        // 一旦这个开关被遗留在开启状态，之后所有普通行走都会在边缘无缘无故减速。
+        // 放在 execute() 而不是 tickPlaceSupport()，是因为后者只在"本 tick 需要放置"时
+        // 才被调用 —— 不需要放置的那些 tick 仍然可能残留上一次的开启状态。
+        LedgeClamp.setActive(false);
 
         // 上一 tick 的挖掘/放置已由原版输入链路完成：清理状态并通知地图/缓存
         if (world != null) {
             if (this.state.breakingPos != null && !MoveGeometry.isSolid(world, this.state.breakingPos)) {
                 notifyBlockChanged(world, this.state.breakingPos);
+                this.breaker.reset();
                 this.state.breakingPos = null;
                 this.state.breakingTicks = 0;
                 this.state.breakingStarted = false;
@@ -183,6 +219,7 @@ public final class PathExecutor {
                 notifyBlockChanged(world, this.pendingPlaceNotify);
                 this.pendingPlaceNotify = null;
             }
+            settleCompletedPlacement(client, world);
         }
 
         // 0) 到达判定（任务级收尾交给宿主：GOTO 停止 / EXPLORE 记区块 / FOLLOW 清路径）
@@ -204,6 +241,12 @@ public final class PathExecutor {
         if (this.state.segmentIndex != this.state.pathIndex) {
             this.state.segmentIndex = this.state.pathIndex;
             this.state.resetSegmentClock();
+            if (PathingConfig.debugPathPlan) {
+                Log.LOGGER.info("[PathPlan] idx={}/{} from={} plan={}",
+                        this.state.pathIndex, path.size(),
+                        MoveGeometry.shortPos(playerPos),
+                        describeNear(path, 0, Math.min(path.size() - 1, 14)));
+            }
         }
 
         // 当前/下一步移动描述（分类器 + 搜索估算代价），供前瞻、疾跑衔接与调试使用
@@ -260,7 +303,7 @@ public final class PathExecutor {
         }
 
         // 6) 分派：挖掘挡路的脚/头格
-        BlockPos blocked = findBlockedCell(client, world, target);
+        BlockPos blocked = findBlockedCell(world, target, playerPos);
         if (blocked != null) {
             if (PathBlockRules.canBreak(world, blocked)) {
                 tickBreak(client, player, blocked);
@@ -484,13 +527,20 @@ public final class PathExecutor {
                     && node.getX() == playerPos.getX() && node.getZ() == playerPos.getZ()
                     && node.getY() == playerPos.getY()
                     && MoveGeometry.isPlayerInWater(world, player, playerPos);
-            if ((node.equals(playerPos) && (groundNode || climbNode)) || waterReached) {
+            // 站到节点上才推进：地面类节点要求真正落地（立柱/上台阶/跑酷完成动作后
+            // 等落稳再切下一段，避免在空中就启动下一段的移动而滑出窄柱/落点），
+            // 攀爬节点在空中贴住梯子就算到达，水中节点按水平列+高度另行判定。
+            boolean groundedArrival = node.equals(playerPos) && groundNode && player.isOnGround();
+            boolean climbArrival = node.equals(playerPos) && climbNode;
+            if (groundedArrival || climbArrival || waterReached) {
                 if (MoveGeometry.isParkourStep(prev, node)) {
                     MoveRiskMemory.recordParkourSuccess(prev, node);
                 }
                 if (groundNode) {
                     MoveRiskMemory.recordPlaceSuccess(node.down());
                 }
+                // 本段动作（放置/跑酷/立柱）完成：让走位瞄准立即接管，不被精确模式优先窗挡 400ms
+                SmoothAim.releasePrecise();
                 this.state.pathIndex = i + 1;
                 this.state.onSegmentProgress();
                 return true;
@@ -767,13 +817,16 @@ public final class PathExecutor {
     // ---------------------------------------------------------------- 跑酷
 
     /**
-     * 跑酷执行（移植 Baritone {@code MovementParkour.updateState} 的时机）：
+     * 跑酷执行（对齐 Baritone {@code MovementParkour.updateState}）：
      * <ul>
      *   <li>掉到起点以下直接放弃本段（{@code UNREACHABLE}）；</li>
      *   <li>目标格 {@code dist >= 3} 或上跳一格时必须疾跑（与原版疾跑跳距离上限一致）；</li>
-     *   <li>站在起点后方（被击退/起步歪了）先走回起点中心，不走也不跳；</li>
-     *   <li>落地前贴边起跳：走到当前格边沿 {@code <= 0.30} 且对准直线轴才按跳；
-     *       3 格平跳要走过起点 0.7 格再起跳（Baritone 防“跳早了掉缺口”）；</li>
+     *   <li>先朝落点中心转正（精确快速瞄准），起跳时 yaw 必须对准跳跃方向——
+     *       原版疾跑跳的 +0.2 水平加成沿实体 yaw 方向，朝向歪了就会掉缺口；
+     *       接近边缘还没转正时先停在边缘等待，不硬跳也不走出边缘；</li>
+     *   <li>贴边起跳（沿向从起点中心算起），上台阶撞墙时允许直接起跳；</li>
+     *   <li>落点无支撑的跑酷放置（parkourPlace）像 Baritone 一样只在离地后瞄准并放置，
+     *       助跑阶段保持朝向跳跃方向；</li>
      *   <li>落点已经越过时靠前进冲过一格，由 {@link #advanceAlongPath} 的 +2 预读接上。</li>
      * </ul>
      */
@@ -790,29 +843,20 @@ public final class PathExecutor {
         int jumpDist = Math.abs(target.getX() - fromNode.getX()) + Math.abs(target.getZ() - fromNode.getZ());
         boolean ascend = target.getY() == fromNode.getY() + 1;
         boolean parkourSprint = jumpDist >= 3 || ascend;
-        double maxJumpDistance;
-        if (ascend) {
-            maxJumpDistance = Math.min(3.0D, ActionCosts.SPRINT_JUMP_MAX_DISTANCE);
-        } else {
-            maxJumpDistance = parkourSprint
-                    ? ActionCosts.SPRINT_JUMP_MAX_DISTANCE
-                    : ActionCosts.WALK_JUMP_MAX_DISTANCE;
-        }
-        if (jumpDist > maxJumpDistance + 1.0E-9D) {
+        // 间隙与距离的换算：jumpDist = gap + 1。
+        // 上限按间隙判定，与搜索层同一套常量（走跳 1 格、疾跑跳 3 格、极限跳 4 格且需高权重）。
+        int gap = jumpDist - 1;
+        int allowedGap = PathingConfig.parkourWeight >= MovementWeights.MIN_EXTREME_PARKOUR_WEIGHT
+                ? SPRINT_JUMP_MAX_GAP + 1   // 允许极限跳
+                : SPRINT_JUMP_MAX_GAP;      // 只到普通疾跑跳
+        if (gap > allowedGap) {
             MoveRiskMemory.recordParkourFailure(fromNode, target);
-            this.host.requestReplan("超出跳跃距离上限 " + jumpDist + " 格");
+            this.host.requestReplan("超出跳跃距离上限 间隙 " + gap + " 格");
             return;
         }
         if (!PathingConfig.allowParkour || PathingConfig.parkourWeight <= 0
                 || (ascend && !PathingConfig.allowParkourAscend)) {
             this.host.requestReplan("跑酷已关闭");
-            return;
-        }
-        if (jumpDist >= 4 && PathingConfig.parkourWeight < MovementWeights.MIN_EXTREME_PARKOUR_WEIGHT) {
-            clearPlaceState(client);
-            MoveRiskMemory.recordParkourFailure(fromNode, target);
-            this.host.requestReplan("三格跑酷权重不足（需跑酷权重≥"
-                    + MovementWeights.MIN_EXTREME_PARKOUR_WEIGHT + "）");
             return;
         }
         if (parkourSprint && !(PathingConfig.allowSprint && SprintPlanner.canSprint(player))) {
@@ -821,10 +865,39 @@ public final class PathExecutor {
             return;
         }
         // Baritone：掉到起点以下就是没跳过去，立刻交给局部重算，别在原地反复试跳
-        if (player.getBlockY() < fromNode.getY()) {
+        if (MoveGeometry.pathPos(player.getWorld(), player).getY() < fromNode.getY()) {
             clearPlaceState(client);
             MoveRiskMemory.recordParkourFailure(fromNode, target);
             this.host.requestReplan("跑酷坠落");
+            return;
+        }
+        // 疾跑跳偶尔会越过目标格落到下一格（尤其三格空档 + 朝向加成）：落地后不要回头
+        // 朝旧节点中心走（表现为“跳完往回走一小段”），直接跳过该节点按后续路径继续。
+        int pastCells = (player.getBlockX() - target.getX()) * dirX
+                + (player.getBlockZ() - target.getZ()) * dirZ;
+        if (player.isOnGround() && pastCells > 0) {
+            MoveRiskMemory.recordParkourSuccess(fromNode, target);
+            SmoothAim.releasePrecise();
+            setForcedJump(client, false);
+            InputArbiter.setMovement(0.0F, 0.0F);
+            List<BlockPos> path = this.host.path();
+            boolean skipSafe = false;
+            if (path != null && this.state.pathIndex + 1 < path.size()) {
+                BlockPos nextNode = path.get(this.state.pathIndex + 1);
+                // 只在下一段是相邻/对角/上下一步时直接跳过；下一段还是跑酷（要从目标格起跳）
+                // 说明落点偏移已经影响助跑位置，交给局部重算重新规划。
+                skipSafe = Math.abs(nextNode.getX() - target.getX()) <= 1
+                        && Math.abs(nextNode.getZ() - target.getZ()) <= 1
+                        && Math.abs(nextNode.getY() - target.getY()) <= 1;
+            }
+            if (skipSafe) {
+                this.state.pathIndex++;
+                this.state.segmentIndex = -1;
+                this.state.resetSegmentClock();
+                this.state.onSegmentProgress();
+            } else {
+                this.host.requestReplan("跑酷越过落点");
+            }
             return;
         }
         double dx = (target.getX() + 0.5D) - player.getX();
@@ -832,70 +905,152 @@ public final class PathExecutor {
         double horiz = Math.sqrt(dx * dx + dz * dz);
         double along = (player.getX() - (fromNode.getX() + 0.5D)) * dirX
                 + (player.getZ() - (fromNode.getZ() + 0.5D)) * dirZ;
-        // 不因为你刚跨进起点列就回头找中心：直接朝落点方向持续疾跑，保留助跑动量。
-        // （旧逻辑在沿向 < -0.15 时取消疾跑并往回走，导致每次跑酷都只剩半格加速距离。）
         float dirXf = 0.0F;
         float dirZf = 0.0F;
+        float yawToTarget = player.getYaw();
         if (horiz > 1.0E-4D) {
             dirXf = (float) (dx / horiz);
             dirZf = (float) (dz / horiz);
-            alignFacing(player, target, this.host.path(), this.state.pathIndex, dx, dz);
+            yawToTarget = yawForDirection(dx, dz);
+            // 直接朝落点中心瞄准（不用前瞻合并点）：跑酷需要尽快把 yaw 对准跳跃方向，
+            // 原版疾跑跳的 +0.2 水平加成按实体 yaw 方向给，朝向误差太大会直接掉缺口。
+            SmoothAim.setPreciseTarget(yawToTarget, 15.0F);
         }
+        float yawError = Math.abs(MathHelper.wrapDegrees(yawToTarget - player.getYaw()));
+        boolean yawReady = yawError <= PARKOUR_TAKEOFF_YAW_TOLERANCE;
+
+        this.state.phase = ExecutionState.Phase.PARKOUR;
+        // 跑酷不能潜行：潜行既会降速（InputArbiter 按原版潜行属性减速），也会取消疾跑，
+        // 助跑距离不够就会直接掉进缺口。上一步可能是搭桥（结束时潜行被按住），必须显式松开。
+        setPathSneak(client, false);
+        InputArbiter.setSprinting(parkourSprint);
+        if (!parkourSprint) {
+            // 非疾跑跳（1 格间隙走跳）不能被残留的疾跑状态加上 +0.2 加成冲过头
+            player.setSprinting(false);
+        }
+
+        World world = client.world;
+        BlockPos support = target.down();
+        boolean needPlace = world != null && parkourPlaceAllowed()
+                && !PathBlockRules.canWalkOn(world, support);
+        boolean jumping = false;
         float speed = 1.0F;
         if (horiz < 0.45D) {
             speed = (float) Math.max(0.2D, horiz / 0.45D);
         }
-        this.state.phase = ExecutionState.Phase.PARKOUR;
-        InputArbiter.setMovement(dirXf * speed, dirZf * speed);
-        InputArbiter.setSprinting(parkourSprint);
-
-        World world = client.world;
-        boolean jump = false;
         if (player.isOnGround()) {
-            // 沿向距离基于起点方块中心固定计算；不能用 distanceToBlockEdgeToward（跨过方块边界后
-            // 它会改成算“下一个方块”的边缘，导致已经越过源方块时反而判不到边缘）。
-            if (ascend) {
-                if (along >= PARKOUR_TAKEOFF_ALONG || player.horizontalCollision) {
+            if (!yawReady && along >= PARKOUR_RUNUP_HOLD_ALONG) {
+                // 已经接近起跳边缘但视角还没对准（拐角接跑酷时常见）：停在边缘等朝向到位
+                speed = 0.0F;
+            } else if (yawReady) {
+                // 沿向距离基于起点方块中心固定计算；不能用 distanceToBlockEdgeToward（跨过方块边界后
+                // 它会改成算“下一个方块”的边缘，导致已经越过源方块时反而判不到边缘）。
+                if (ascend) {
                     // 上跳一格：贴边或撞上台阶侧面起跳
-                    jump = true;
+                    jumping = along >= PARKOUR_TAKEOFF_ALONG || player.horizontalCollision;
+                } else if (parkourSprint) {
+                    jumping = along >= PARKOUR_TAKEOFF_ALONG;
+                } else {
+                    jumping = along >= PARKOUR_WALK_TAKEOFF_ALONG;
                 }
-            } else if (jumpDist >= 3) {
-                if (along >= PARKOUR_TAKEOFF_ALONG) {
-                    // 到达起跳边缘附近就按跳；速度/对正只影响落点稳定性，不能因此不跳而直接走出去
-                    jump = true;
-                }
-            } else if (along >= PARKOUR_WALK_TAKEOFF_ALONG) {
-                jump = true;
             }
         }
+        InputArbiter.setMovement(dirXf * speed, dirZf * speed);
 
-        // 跑酷落点放置（默认关闭）：只允许在已经离地后再尝试，不在起点蹲着放
-        BlockPos support = target.down();
-        if (parkourPlaceAllowed() && world != null && !player.isOnGround()
-                && !PathBlockRules.canWalkOn(world, support)) {
-            attemptParkourLandingPlace(client, player, support);
+        // 空中越过（或接近）落点中心后，不再朝中心回拉：世界空间反向输入会让人在空中/落地前
+        // 明显往回缩一下。改为松开水平输入，靠惯性落到落点格（或由上面的越过处理接上后续路径）。
+        boolean coastingPastCenter = !player.isOnGround() && along >= jumpDist - 0.15D;
+        if (coastingPastCenter) {
+            InputArbiter.setMovement(0.0F, 0.0F);
+        }
+        // 跑酷落点放置：像 Baritone MovementParkour 一样只在高空（离地后）瞄准并放置；
+        // 助跑阶段不转向落点贴面，避免把疾跑跳的朝向加成带歪。
+        if (needPlace && !player.isOnGround()) {
+            attemptParkourLandingPlace(client, player, target, support);
         }
 
-        setForcedJump(client, jump);
+        setForcedJump(client, jumping);
         this.host.setStatusText((ascend ? "疾跑上跳 " : (parkourSprint ? "疾跑跑酷 " : "跑酷跳跃 "))
                 + jumpDist + " 格 → " + MoveGeometry.shortPos(target));
     }
 
-    /** 跑酷落点空中放置：不打断移动、不潜行、不清空速度，通过原版使用键放置。 */
-    private void attemptParkourLandingPlace(MinecraftClient client, ClientPlayerEntity player, BlockPos support) {
+    /**
+     * 跑酷落点空中放置：不打断移动、不潜行、不清空速度，通过原版使用键放置。
+     *
+     * <p>锚点顺序对齐 Baritone {@code MovementParkour} 的 {@code attemptToPlaceABlock(preferDown=true)}：
+     * 优先 DOWN（空中垂直往下放不需要转头、稳定），其次玩家这一侧最近的水平面；
+     * 由 {@link #findPlacementForCell} 逐个做真实射线校验后返回第一个可行面。
+     */
+    private void attemptParkourLandingPlace(MinecraftClient client, ClientPlayerEntity player,
+                                            BlockPos target, BlockPos support) {
         if (!parkourPlaceAllowed()) {
             return;
         }
-        if (!ensureBlockInHand(player)) {
+        World world = client.world;
+        if (world == null) {
             return;
         }
-        Placement placement = findPlacement(client, player, support, player.getBlockInteractionRange());
-        if (placement == null) {
+        double reach = player.getBlockInteractionRange();
+        Placement landing = findParkourPlacement(client, player, world, support, reach);
+        if (landing != null) {
+            if (!ensureBlockInHand(player)) {
+                return;
+            }
+            SmoothAim.setPreciseTarget(landing.aimed().yaw(), landing.aimed().pitch());
+            requestPlaceWithKeys(client, player, landing.aim(), landing.aimed());
             return;
         }
-        BridgeAim.Aimed aimed = placement.aimed();
-        SmoothAim.setTarget(aimed.yaw(), aimed.pitch());
-        requestPlaceWithKeys(client, player, placement.aim(), aimed);
+        // 还没看到可贴面：先转向落点方向并压低视角，飞出角度后下一 tick 就能命中
+        double dx = (target.getX() + 0.5D) - player.getX();
+        double dz = (target.getZ() + 0.5D) - player.getZ();
+        if (Math.hypot(dx, dz) > 1.0E-4D) {
+            SmoothAim.setPreciseTarget(yawForDirection(dx, dz), 50.0F);
+        }
+    }
+
+    /**
+     * 跑酷落点可贴面搜索：目标格可替换就直接替换；否则按 [DOWN, 玩家同侧最近的水平锚点...]
+     * 顺序尝试五个方向（与 {@link #findBridgePlacement} 共用同一套原版校验）。
+     */
+    private Placement findParkourPlacement(MinecraftClient client, ClientPlayerEntity player,
+                                           World world, BlockPos support, double reach) {
+        // Baritone：DOWN 优先（空中不用转头、稳定）；其余水平面按“在玩家这一侧 + 距离近”排序
+        List<Direction> order = new ArrayList<>(5);
+        order.add(Direction.DOWN);
+        Direction[] horizontal = new Direction[HORIZONTALS.length];
+        double[] score = new double[HORIZONTALS.length];
+        int count = 0;
+        double px = player.getX() - (support.getX() + 0.5D);
+        double pz = player.getZ() - (support.getZ() + 0.5D);
+        double pl = Math.hypot(px, pz);
+        for (Direction side : HORIZONTALS) {
+            BlockPos anchor = support.offset(side);
+            if (!PathBlockRules.canPlaceAgainst(world, anchor)) {
+                continue;
+            }
+            double ax = anchor.getX() - support.getX();
+            double az = anchor.getZ() - support.getZ();
+            double dot = pl > 1.0E-4D ? (ax * px + az * pz) / (Math.hypot(ax, az) * pl) : 0.0D;
+            double dist = Math.hypot(player.getX() - (anchor.getX() + 0.5D),
+                    player.getZ() - (anchor.getZ() + 0.5D));
+            horizontal[count] = side;
+            score[count] = -dot * 10.0D + dist;
+            count++;
+        }
+        for (int i = 0; i < count; i++) {
+            for (int j = i + 1; j < count; j++) {
+                if (score[j] < score[i]) {
+                    Direction td = horizontal[i];
+                    horizontal[i] = horizontal[j];
+                    horizontal[j] = td;
+                    double ts = score[i];
+                    score[i] = score[j];
+                    score[j] = ts;
+                }
+            }
+            order.add(horizontal[i]);
+        }
+        return findPlacementForCell(client, player, world, support, order.toArray(new Direction[0]), reach);
     }
 
     private static boolean parkourPlaceAllowed() {
@@ -915,7 +1070,7 @@ public final class PathExecutor {
         }
         this.state.phase = ExecutionState.Phase.CLIMBING;
         InputArbiter.setSprinting(false);
-        boolean up = target.getY() > player.getBlockY();
+        boolean up = target.getY() > MoveGeometry.pathPos(client.world, player).getY();
         double dx = (target.getX() + 0.5D) - player.getX();
         double dz = (target.getZ() + 0.5D) - player.getZ();
         double dist = Math.hypot(dx, dz);
@@ -990,38 +1145,56 @@ public final class PathExecutor {
 
     // ---------------------------------------------------------------- 转向
 
-    /** 玩家离当前节点中心小于这个距离时，改用更靠后的节点作为观察点，避免贴中心时方向瞬间翻转。 */
-    private static final double AIM_NEAR_DISTANCE = 0.8D;
+    /**
+     * 瞄准时「向前合并多少个节点」。
+     *
+     * <h3>为什么不再逐节点瞄准</h3>
+     * 旧实现每 tick 都指向 {@code path[pathIndex]} 的中心。问题不是抖，而是<b>太频繁</b>：
+     * 路径每前进一格，目标点就换一次，方向随之跳变；90° 折线更是每格掉头一次。
+     * 结果 {@link SmoothAim} 每次都从零重新加速，视角一直在追赶一个不断跳动的目标。
+     *
+     * <p>改成「看向前方第 N 个节点」后，目标点只在每 N 格才切换一次，
+     * 中间的若干格共用同一个目标 —— 转向指令频率直接降到 1/N。
+     *
+     * <h3>为什么是 3</h3>
+     * 太小（1）等于没合并；太大（≥5）在窄地形里会指向拐角之后，走出路径。
+     * 3 格约等于 0.7 秒的行走距离，既足够平滑，又不会越过拐弯。
+     */
+    private static final int AIM_MERGE_NODES = 3;
 
     private static float yawForDirection(double dx, double dz) {
         return (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F;
     }
 
     /**
-     * 计算朝向用的方向向量。玩家贴近（或越过）当前节点中心时，指向该中心的方位角会不稳定
-     * （穿过中心会在相邻 tick 间翻转 180°），此时改为指向路径上更靠后的下一个足够远的节点中心，
-     * 让视线稳定地沿路径前进。返回 {@code null} 表示已经贴着路径末端中心，本轮不更新朝向。
+     * 计算朝向用的方向向量。
+     *
+     * <p>取「当前节点之后的第 {@link #AIM_MERGE_NODES} 个节点」作为观察点；
+     * 路径剩余不足时退回最后一个节点。这样相邻的多格共用同一个朝向目标。
+     *
+     * <p>这个做法同时解决了「贴到节点中心时方向翻转 180°」的老问题：
+     * 观察点永远在 3 格开外，玩家不可能越过它，所以不存在穿心翻转。
+     *
+     * @return {@code {dx, dz}}；返回 {@code null} 表示本轮不应更新朝向
      */
     private static double[] aimDirection(ClientPlayerEntity player, List<BlockPos> path, int pathIndex,
                                          BlockPos target, double dx, double dz) {
-        if (target == null) {
+        if (path == null || path.isEmpty()) {
             return Math.hypot(dx, dz) < 1.0E-4D ? null : new double[]{dx, dz};
         }
-        double tx = target.getX() + 0.5D - player.getX();
-        double tz = target.getZ() + 0.5D - player.getZ();
-        if (Math.hypot(tx, tz) >= AIM_NEAR_DISTANCE || path == null || path.isEmpty()) {
-            return new double[]{dx, dz};
-        }
         int idx = Math.max(0, Math.min(path.size() - 1, pathIndex));
-        for (int i = idx + 1; i < path.size() && i <= idx + 4; i++) {
-            BlockPos n = path.get(i);
-            double nx = n.getX() + 0.5D - player.getX();
-            double nz = n.getZ() + 0.5D - player.getZ();
-            if (Math.hypot(nx, nz) >= AIM_NEAR_DISTANCE) {
-                return new double[]{nx, nz};
-            }
+
+        // 观察点：向前合并 N 个节点（越界则取末尾）
+        int lookIndex = Math.min(path.size() - 1, idx + AIM_MERGE_NODES);
+        BlockPos look = path.get(lookIndex);
+        double lx = look.getX() + 0.5D - player.getX();
+        double lz = look.getZ() + 0.5D - player.getZ();
+
+        // 观察点几乎与玩家重合（路径快走完）：退回用调用方给的原始方向
+        if (Math.hypot(lx, lz) < 1.0E-4D) {
+            return Math.hypot(dx, dz) < 1.0E-4D ? null : new double[]{dx, dz};
         }
-        return null;
+        return new double[]{lx, lz};
     }
 
     /** 只平滑更新 yaw（跑酷/下落/涉水），俯仰状态保持不变。 */
@@ -1044,9 +1217,15 @@ public final class PathExecutor {
             return;
         }
         float yaw = yawForDirection(dir[0], dir[1]);
+
+        // pitch 用与 yaw 相同的观察点，保持「视线落在一个点上」的一致性。
+        // 旧实现固定看 pathIndex + 2，既和 yaw 的观察点不一致，又每 tick 重算；
+        // 现在随 yaw 一起只在合并节点切换时才变化。
         float pitch = 10.0F;
         if (path != null && !path.isEmpty()) {
-            BlockPos ahead = path.get(Math.min(path.size() - 1, Math.max(1, pathIndex + 2)));
+            int idx = Math.max(0, Math.min(path.size() - 1, pathIndex));
+            int lookIndex = Math.min(path.size() - 1, idx + AIM_MERGE_NODES);
+            BlockPos ahead = path.get(lookIndex);
             double lx = ahead.getX() + 0.5D - player.getX();
             double lz = ahead.getZ() + 0.5D - player.getZ();
             double dist = Math.hypot(lx, lz);
@@ -1095,7 +1274,7 @@ public final class PathExecutor {
             this.state.ticksAway = 0;
             return false;
         }
-        int py = player.getBlockY();
+        int py = playerPos.getY();
         int minY = Math.min(prev.getY(), target.getY()) - 4;
         int maxY = Math.max(prev.getY(), target.getY()) + 4;
         if (py < minY || py > maxY) {
@@ -1314,11 +1493,23 @@ public final class PathExecutor {
         return headCell;
     }
 
-    private static BlockPos findBlockedCell(MinecraftClient client, World world, BlockPos target) {
+    private static BlockPos findBlockedCell(World world, BlockPos target, BlockPos playerPos) {
+        BlockPos head = target.up();
+        // 向斜下方/下方进入目标格时，脚格在玩家脚下，先挖与玩家同高/上方的头格才看得到脚格；
+        // 其他情况按脚先头后的常规顺序。
+        boolean descending = playerPos != null && target.getY() < playerPos.getY();
+        if (descending) {
+            if (!PathBlockRules.canWalkThrough(world, head, PathingConfig.allowOpenDoors)) {
+                return head;
+            }
+            if (!PathBlockRules.canWalkThrough(world, target, PathingConfig.allowOpenDoors)) {
+                return target;
+            }
+            return null;
+        }
         if (!PathBlockRules.canWalkThrough(world, target, PathingConfig.allowOpenDoors)) {
             return target;
         }
-        BlockPos head = target.up();
         if (!PathBlockRules.canWalkThrough(world, head, PathingConfig.allowOpenDoors)) {
             return head;
         }
@@ -1349,81 +1540,59 @@ public final class PathExecutor {
     private void tickBreak(MinecraftClient client, ClientPlayerEntity player, BlockPos pos) {
         this.state.phase = ExecutionState.Phase.BREAKING;
         World world = client.world;
-        double reach = player.getBlockInteractionRange();
+        if (world == null) {
+            this.host.requestReplan("无法破坏方块 " + MoveGeometry.shortPos(pos));
+            return;
+        }
         if (this.state.breakingPos == null || !this.state.breakingPos.equals(pos)) {
             this.state.breakingPos = pos;
             this.state.breakingTicks = 0;
             this.state.breakingStarted = false;
-            selectBestBreakingTool(player, client.world, pos);
-            double cost = PathBlockRules.breakCostTicks(player, client.world, pos);
-            if (cost < 0.0D) {
-                this.host.requestReplan("无法破坏方块 " + MoveGeometry.shortPos(pos));
-                return;
-            }
-            this.state.breakingMaxTicks = Math.max(BREAK_TIMEOUT_TICKS, (int) Math.ceil(cost) + 120);
         }
         this.state.breakingTicks++;
-        if (this.state.breakingTicks > this.state.breakingMaxTicks) {
-            this.host.requestReplan("挖掘超时 " + MoveGeometry.shortPos(pos));
-            return;
-        }
 
         InputArbiter.clearMovement();
         setPathSneak(client, false);
         setForcedJump(client, false);
 
-        BridgeAim.Aimed aimed = BridgeAim.aimAtBlockFace(player, world, pos, reach);
-        float yaw;
-        float pitch;
-        if (aimed != null) {
-            yaw = aimed.yaw();
-            pitch = aimed.pitch();
-        } else {
-            double dx = (pos.getX() + 0.5D) - player.getX();
-            double dy = (pos.getY() + 0.5D) - player.getEyeY();
-            double dz = (pos.getZ() + 0.5D) - player.getZ();
-            double horiz = Math.sqrt(dx * dx + dz * dz);
-            yaw = MathHelper.wrapDegrees((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
-            pitch = MathHelper.clamp((float) -Math.toDegrees(Math.atan2(dy, horiz)), -90.0F, 90.0F);
-        }
-        SmoothAim.setTarget(yaw, pitch);
-        VanillaInteraction.wantEntityAimCrosshair();
-        if (!SmoothAim.isAimed(1.5F)) {
-            this.host.setStatusText("瞄准方块 " + MoveGeometry.shortPos(pos) + " ...");
-            return;
-        }
-
-        // 按原版准星射线校验：只有真实视角正对目标方块时才按住攻击键
-        VanillaInteraction.refreshCrosshair(client);
-        HitResult target = client.crosshairTarget;
-        if (!(target instanceof BlockHitResult hit) || !hit.getBlockPos().equals(pos)) {
-            this.host.setStatusText("瞄准方块 " + MoveGeometry.shortPos(pos) + " ...");
-            return;
-        }
-        this.state.breakingSide = hit.getSide();
-        this.state.breakingStarted = true;
-        this.host.setStatusText("挖掘方块 " + MoveGeometry.shortPos(pos) + " ...");
-        VanillaInteraction.wantAttack();
-    }
-
-    private static void selectBestBreakingTool(ClientPlayerEntity player, World world, BlockPos pos) {
-        BlockState state = world.getBlockState(pos);
-        PlayerInventory inv = player.getInventory();
-        int original = inv.selectedSlot;
-        int bestSlot = original;
-        float bestDelta = state.calcBlockBreakingDelta(player, world, pos);
-        for (int i = 0; i < 9; i++) {
-            if (i == original) {
-                continue;
+        BlockBreaker.Result result = this.breaker.tick(client, player, pos);
+        switch (result) {
+            case BROKEN -> {
+                notifyBlockChanged(world, pos);
+                this.state.breakingPos = null;
+                this.state.breakingTicks = 0;
+                this.state.breakingStarted = false;
+                this.state.phase = ExecutionState.Phase.IDLE;
             }
-            inv.selectedSlot = i;
-            float delta = state.calcBlockBreakingDelta(player, world, pos);
-            if (delta > bestDelta) {
-                bestDelta = delta;
-                bestSlot = i;
+            case AIMING -> {
+                this.state.breakingStarted = false;
+                this.host.setStatusText("瞄准方块 " + MoveGeometry.shortPos(pos) + " ...");
+            }
+            case ATTACKING -> {
+                this.state.breakingStarted = true;
+                this.host.setStatusText("挖掘方块 " + MoveGeometry.shortPos(pos) + " ...");
+            }
+            case OUT_OF_REACH -> {
+                if (this.state.breakingTicks > BREAK_OUT_OF_REACH_GRACE_TICKS) {
+                    this.breaker.reset();
+                    this.state.breakingPos = null;
+                    this.state.breakingTicks = 0;
+                    this.state.breakingStarted = false;
+                    this.host.requestReplan("无法破坏方块 " + MoveGeometry.shortPos(pos));
+                } else {
+                    this.host.setStatusText("瞄准方块 " + MoveGeometry.shortPos(pos) + " ...");
+                }
+            }
+            case TIMEOUT -> {
+                this.breaker.reset();
+                this.state.breakingPos = null;
+                this.state.breakingTicks = 0;
+                this.state.breakingStarted = false;
+                this.host.requestReplan("挖掘超时 " + MoveGeometry.shortPos(pos));
+            }
+            case NO_WORLD -> {
             }
         }
-        inv.selectedSlot = bestSlot;
     }
 
     // ---------------------------------------------------------------- 放置 / 立柱 / 垫脚
@@ -1432,36 +1601,56 @@ public final class PathExecutor {
     private record Placement(BridgeAim.Aim aim, BridgeAim.Aimed aimed) {
     }
 
-    private static Placement findPlacement(MinecraftClient client, ClientPlayerEntity player,
-                                           BlockPos target, double reach) {
-        World world = client.world;
-        if (world == null) {
-            return null;
-        }
-        for (Direction side : Direction.values()) {
-            BlockPos support = target.offset(side.getOpposite());
-            if (!PathBlockRules.canWalkOn(world, support)) {
-                continue;
-            }
-            BridgeAim.Aim aim = new BridgeAim.Aim(side, support, target);
-            BridgeAim.Aimed aimed = BridgeAim.aimAtFace(player, world, aim, reach);
-            if (aimed == null) {
-                continue;
-            }
-            // 射线能打到还不够：再按原版 ItemPlacementContext 校验最终放置格是否等于目标
-            if (!BridgeValidator.validate(client, aim, aimed.hit()).ok()) {
-                continue;
-            }
-            return new Placement(aim, aimed);
-        }
-        return null;
-    }
+    private static final Direction[] HORIZONTALS = {
+            Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
 
+    /** 可贴靠锚点的方向（对齐 Baritone {@code HORIZONTALS_BUT_ALSO_DOWN}，不含 UP）。 */
+    private static final Direction[] ANCHOR_DIRECTIONS = {
+            Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.DOWN};
+
+    /**
+     * 放置一个支撑方块（搭桥 / 补洞）。
+     *
+     * <h2>几何：为什么必须探出边缘</h2>
+     * 设玩家站在 A 格，要填的是 {@code cell}（= A 朝行进方向偏移一格的地板）。
+     * 能贴的锚点就是 A 自己脚下那块 {@code A.floor}，要打的是它<b>朝 cell 的侧面</b>。
+     *
+     * <p>A 的侧面位于平面 {@code x = A.x + 1}（朝 +x 时），竖直范围 {@code A.floor.y .. +1}。
+     * 从 A 中心或边缘朝「侧面中心」打射线时，射线在到达该平面之前就已经穿过
+     * {@code A.floor} 的顶面 —— 因为眼睛在顶面之上、而侧面中心在顶面之下。
+     * 于是 {@code raycast} 命中的是顶面，原版会把方块放到 {@code A.floor.up()}，
+     * 也就是玩家自己身上，{@code canPlace()} 返回 false。
+     *
+     * <p>唯一的出路是<b>让身体探出边缘</b>：眼睛越过 {@code x = A.x + 1} 之后，
+     * 侧面才成为射线的第一交点。原版 {@code clipAtLedge} 允许身体最多探出 0.3 格
+     * 而不掉下去，所以身体中心的目标位置是
+     * {@code A 中心 + 0.5（到格边）+ 0.3（探出）= 0.8 格}。
+     * 这个 0.8 与 {@code ActionCosts.WALK_OFF_BLOCK_COST}（"走出边缘只需走 0.8 格"）同源。
+     *
+     * <h2>三个阶段</h2>
+     * <ol>
+     *   <li><b>APPROACH</b>：潜行走向边缘站位点（探出 0.8 格）；</li>
+     *   <li><b>AIM</b>：站定后枚举 5 个贴面找可见角度，交给 {@link SmoothAim} 转过去；</li>
+     *   <li><b>PLACE</b>：对准后按原版使用键，由 {@code doItemUse} 发包。</li>
+     * </ol>
+     *
+     * @return {@code true} = 本 tick 已占用（调用方应立即返回）；{@code false} = 支撑已就位，继续走
+     */
     private boolean tickPlaceSupport(MinecraftClient client, ClientPlayerEntity player, BlockPos node,
                                      BlockPos support, List<BlockPos> path) {
         this.state.phase = ExecutionState.Phase.PLACING;
         World world = client.world;
         InputArbiter.setSprinting(false);
+
+        // 每 tick 先复位边缘钳制，只在"走向边缘"那一步重新打开。
+        //
+        // 必须这样做的原因：clipAtLedge() 为 true 时，原版会把玩家在方块边缘附近的
+        // 移动速度压下来。如果钳制被遗留在开启状态（例如走了直接放置/立柱等提前返回的分支），
+        // 之后所有普通行走都会在边缘减速 —— 表现为「寻路一走到方块边缘就变慢」。
+        // 开-关必须每 tick 成对，不能依赖某条分支的收尾。
+        LedgeClamp.setActive(false);
+
+        // 支撑已经出现（上一 tick 的放置生效了）：收工，继续走路
         if (PathBlockRules.canWalkOn(world, support)) {
             MoveRiskMemory.recordPlaceSuccess(support);
             clearPlaceState(client);
@@ -1475,15 +1664,23 @@ public final class PathExecutor {
             this.host.stopTask("没有可放置的方块（快捷栏或副手）");
             return true;
         }
+
+        // 换了要放的格子：重置相位
         if (this.state.placingPos == null || !this.state.placingPos.equals(support)) {
             clearPlaceState(client);
             this.state.placingPos = support;
-            this.state.placingPillar = support.equals(player.getBlockPos())
-                    && node.getX() == player.getBlockX()
-                    && node.getZ() == player.getBlockZ();
             this.state.placingTicks = 0;
             this.state.placeCooldownTicks = 0;
         }
+
+        // 立柱判定只能看路径步本身（同列竖直上升 1 格），不能看玩家当前所在列：
+        // 搭桥时玩家探出边缘后中心会进入目标节点列，而支撑格恰好也在玩家所在列，
+        // 旧判定会把平桥误判成立柱（清移动、松潜行、原地起跳），玩家直接掉下去。
+        BlockPos prevStep = (path != null && this.state.pathIndex > 0
+                && this.state.pathIndex - 1 < path.size())
+                ? path.get(this.state.pathIndex - 1) : null;
+        this.state.placingPillar = MoveGeometry.isPillarStep(prevStep, node);
+
         this.state.placingTicks++;
         if (this.state.placingTicks > PLACE_TIMEOUT_TICKS) {
             MoveRiskMemory.recordPlaceFailure(support);
@@ -1491,127 +1688,340 @@ public final class PathExecutor {
             return true;
         }
         double reach = player.getBlockInteractionRange();
+
+        // ---------------- 立柱（原地往上垫）：目标格在自己所站的列上 ----------------
         if (this.state.placingPillar) {
-            InputArbiter.clearMovement();
-            setPathSneak(client, false);
-            if (!PathBlockRules.canWalkOn(world, support.down())) {
-                this.host.requestReplan("柱式上搭缺少支撑");
-                return true;
-            }
-            setForcedJump(client, true);
-            this.host.setStatusText("垫脚上搭 " + MoveGeometry.shortPos(support) + " ...");
-            if (player.getBoundingBox().minY >= support.getY() + 1.0D) {
-                BridgeAim.Aim aim = null;
-                BridgeAim.Aimed aimed = null;
-                BlockState supportState = world.getBlockState(support);
-                if (!supportState.isAir() && PathBlockRules.isReplaceable(supportState)) {
-                    // 脚底格是可替换低方块（单层雪/高草等）：射线会先打到它，直接瞄准该格顶面让原版替换掉
-                    BridgeAim.Aim replaceAim = new BridgeAim.Aim(Direction.UP, support, support);
-                    BridgeAim.Aimed replaceAimed = BridgeAim.aimAtFace(player, world, replaceAim, reach);
-                    if (replaceAimed != null
-                            && BridgeValidator.validate(client, replaceAim, replaceAimed.hit()).ok()) {
-                        aim = replaceAim;
-                        aimed = replaceAimed;
-                    }
-                }
-                if (aimed == null) {
-                    aim = new BridgeAim.Aim(Direction.UP, support.down(), support);
-                    aimed = BridgeAim.aimAtFace(player, world, aim, reach);
-                }
-                if (aimed == null) {
-                    return true;
-                }
-                SmoothAim.setTarget(aimed.yaw(), aimed.pitch());
-                requestPlaceWithKeys(client, player, aim, aimed);
-            }
+            return tickPlacePillar(client, player, support, reach);
+        }
+
+        // ---------------- 桥接：与 Baritone MovementTraverse 同一套做法 ----------------
+        return tickPlaceBridge(client, player, node, support, prevStep, reach);
+    }
+
+    /**
+     * 桥接放置。照 Baritone {@code MovementTraverse.updateState()} 的做法：
+     *
+     * <ol>
+     *   <li>要放的格子是路径节点正下方 {@code support}（不依赖玩家当前碰撞箱覆盖了哪块）；</li>
+     *   <li>像 Baritone {@code attemptToPlaceABlock} 一样，枚举 {@code support} 四周（北/南/东/西/下）
+     *       可贴靠的锚点，找第一个当前视线上真正可见、且原版校验能放进 {@code support} 的面；</li>
+     *   <li>还没看到可放置面时继续走向目标格中心；距离目标格中心 &lt; 0.6 或已经看到可放置面时
+     *       按住潜行（原版 {@code clipAtLedge()} 在潜行时为真，不会走出边缘，也允许探出最多 0.3 格）；</li>
+     *   <li>看到可放置面后停下前进、精确瞄准并在潜行状态下按使用键，潜行一直保持到目标格有支撑。</li>
+     * </ol>
+     *
+     * <p><b>之前的问题</b>：① 在玩家探出边缘、中心进入目标列时，被 {@code tickPlaceSupport}
+     * 误判成“立柱”，于是清空移动、松开潜行并原地起跳，残余动量直接把玩家带下边缘；
+     * ② 找到可放置面时调用 {@code placeWith}，其中又把潜行键松开了；
+     * ③ 只从玩家碰撞箱下的脚下方块找锚点，且硬性要求 {@code overhang > 0}，探出到极限
+     * （碰撞箱离开脚下方块后 {@code findFootBlock} 返回 null）时反而永远找不到放置面。
+     *
+     * @return {@code true} = 本 tick 已占用
+     */
+    private boolean tickPlaceBridge(MinecraftClient client, ClientPlayerEntity player,
+                                    BlockPos node, BlockPos support, BlockPos prevNode, double reach) {
+        World world = client.world;
+        if (world == null) {
+            return true;
+        }
+        LedgeClamp.setActive(false);
+        InputArbiter.setSprinting(false);
+        // 搭桥过程从不起跳：清掉上一段（立柱/跑酷/上台阶）可能残留的强制跳跃标记
+        setForcedJump(client, false);
+
+        // 与立柱的分工：同列竖直 +1 才是立柱；这里处理水平相邻（含平桥与“垫一格再上跳”）。
+        // 由于放置期间 execute 会跳过偏离检查，被击退/踩空掉到起点层以下要立刻重算。
+        BlockPos levelRef = prevNode != null ? prevNode : node;
+        if (MoveGeometry.pathPos(world, player).getY() < levelRef.getY()) {
+            MoveRiskMemory.recordPlaceFailure(support);
+            this.host.requestReplan("搭桥坠落");
             return true;
         }
 
-        Placement placement = findPlacement(client, player, support, reach);
-        if (placement != null) {
-            InputArbiter.clearMovement();
-            setPathSneak(client, true);
-            BridgeAim.Aimed aimed = placement.aimed();
-            SmoothAim.setTarget(aimed.yaw(), aimed.pitch());
-            requestPlaceWithKeys(client, player, placement.aim(), aimed);
-            return true;
-        }
-
-        // 当前站位没有“能看见且原版校验通过”的放置面：先找一个安全地面站位，避免朝坑里/脚底硬瞄。
-        BlockPos stance = findPlacementStance(world, player, support);
-        if (stance != null && !stance.equals(player.getBlockPos()) && this.state.placingTicks <= 40) {
-            double sdx = (stance.getX() + 0.5D) - player.getX();
-            double sdz = (stance.getZ() + 0.5D) - player.getZ();
-            double sDist = Math.hypot(sdx, sdz);
-            if (sDist > 0.08D) {
-                this.state.placementRelocating = true;
-                setPathSneak(client, true);
-                double speed = Math.min(1.0D, sDist / 0.3D);
-                InputArbiter.setMovement((float) (sdx / sDist * speed), (float) (sdz / sDist * speed));
-                this.host.setStatusText("移动到可放置位置 " + MoveGeometry.shortPos(stance) + " ...");
-                return true;
-            }
-        }
-        // 没有更安全的备用站位（例如正从岸边向虚空搭桥）：继续潜行向落点边缘靠近再尝试放置，
-        // 但限时避免原地一直空放。
         double dx = (node.getX() + 0.5D) - player.getX();
         double dz = (node.getZ() + 0.5D) - player.getZ();
         double horiz = Math.hypot(dx, dz);
-        if (horiz > 0.08D && this.state.placingTicks <= 40) {
-            this.state.placementRelocating = true;
-            setPathSneak(client, true);
-            double speed = Math.min(0.6D, Math.max(0.2D, horiz / 0.3D));
-            InputArbiter.setMovement((float) (dx / horiz * speed), (float) (dz / horiz * speed));
-            this.host.setStatusText("靠近边缘搭方块 " + MoveGeometry.shortPos(support) + " ...");
+        // Baritone MovementTraverse 的 dist1：到目标格中心的切比雪夫距离
+        double distToDest = Math.max(Math.abs(dx), Math.abs(dz));
+
+        Placement placement = findBridgePlacement(client, player, world, support, prevNode, reach);
+
+        // Baritone：看到可放置面（READY_TO_PLACE）或离目标格中心不足 0.6 格时潜行。
+        // 0.6 = 到边缘还有 0.1 格，留出足够时间让原版边缘钳制在本 tick 生效。
+        setPathSneak(client, placement != null || distToDest < 0.6D);
+
+        if (placement != null) {
+            // 已找到可见放置面：停下前进，精确瞄准；对准后由原版 doItemUse 放置（潜行保持开启）
+            InputArbiter.setMovement(0.0F, 0.0F);
+            SmoothAim.setPreciseTarget(placement.aimed().yaw(), placement.aimed().pitch());
+            if (requestPlaceWithKeys(client, player, placement.aim(), placement.aimed())) {
+                this.host.setStatusText("搭桥中 " + MoveGeometry.shortPos(support));
+            } else {
+                this.host.setStatusText("瞄准桥面 " + MoveGeometry.shortPos(support) + " ...");
+            }
             return true;
         }
-        InputArbiter.clearMovement();
-        setPathSneak(client, true);
-        this.host.setStatusText("寻找放置角度 " + MoveGeometry.shortPos(support) + " ...");
-        if (this.state.placingTicks > 40) {
-            MoveRiskMemory.recordPlaceFailure(support);
-            this.host.requestReplan("没有可见的放置角度 " + MoveGeometry.shortPos(support));
-            return true;
+
+        // 还没有可见放置面：继续走向目标格中心（接近边缘时已在潜行，受原版边缘钳制保护）
+        if (horiz > 1.0E-4D) {
+            InputArbiter.setMovement((float) (dx / horiz), (float) (dz / horiz));
+            SmoothAim.setTarget(yawForDirection(dx, dz), 20.0F);
+        } else {
+            InputArbiter.setMovement(0.0F, 0.0F);
         }
+        this.host.setStatusText("走向边缘搭桥 " + MoveGeometry.shortPos(support) + " ...");
         return true;
     }
 
     /**
-     * 附近能站且能看到目标支撑面的备用站位：找最近的安全地面格，玩家先挪过去再重新瞄准。
-     * 找不到返回 {@code null}（调用方等待到超时后重算并写入失败记忆）。
+     * 按 Baritone {@code MovementHelper.attemptToPlaceABlock} 的方式寻找可放置面：
+     * <ul>
+     *   <li>目标格本身是可替换方块（草/雪层等）时，直接瞄准它任意可见面替换；</li>
+     *   <li>否则枚举目标格北/南/东/西/下五个相邻锚点，优先来向（路径上一步的支撑块），
+     *       锚点必须可贴靠（{@code PathBlockRules.canPlaceAgainst}），算出的面用几何射线和
+     *       原版 {@link BridgeValidator} 双重校验，放置格必须正好是 {@code support}。</li>
+     * </ul>
+     *
+     * <p>是否“看得见”完全交给真实射线判定（眼睛越过边缘平面后才能打到侧面），
+     * 不再用玩家中心探出量做硬性门槛。
      */
-    private static BlockPos findPlacementStance(World world, ClientPlayerEntity player, BlockPos support) {
-        BlockPos origin = player.getBlockPos();
-        int standY = origin.getY();
-        BlockPos best = null;
-        double bestDist = Double.MAX_VALUE;
-        for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -2; dz <= 2; dz++) {
-                if (dx == 0 && dz == 0) {
-                    continue;
-                }
-                BlockPos p = new BlockPos(support.getX() + dx, standY, support.getZ() + dz);
-                if (p.equals(origin)) {
-                    continue;
-                }
-                if (!PathBlockRules.canWalkOn(world, p.down())
-                        || !PathBlockRules.canFullyPassThrough(world, p)
-                        || !PathBlockRules.canFullyPassThrough(world, p.up())) {
-                    continue;
-                }
-                double d = Math.pow(player.getX() - (p.getX() + 0.5D), 2)
-                        + Math.pow(player.getZ() - (p.getZ() + 0.5D), 2);
-                if (d < 0.04D) {
-                    continue;
-                }
-                if (d < bestDist) {
-                    bestDist = d;
-                    best = p;
+    private Placement findBridgePlacement(MinecraftClient client, ClientPlayerEntity player, World world,
+                                          BlockPos support, BlockPos prevNode, double reach) {
+        return findPlacementForCell(client, player, world, support,
+                bridgeAnchorOrder(player, support, prevNode), reach);
+    }
+
+    /**
+     * 为 {@code cell} 找一个当前视线上可见、原版校验能放进去的可贴面。
+     *
+     * <p>与 Baritone {@code MovementHelper.attemptToPlaceABlock} 同一套逻辑：
+     * 目标格本身可替换就直接替换；否则按给定方向顺序枚举相邻锚点，锚点必须可贴靠
+     * （{@code PathBlockRules.canPlaceAgainst}），用几何射线 + {@link BridgeValidator} 双重校验。
+     * 搭桥与跑酷落点放置共用本方法，只是锚点方向顺序不同。
+     */
+    private Placement findPlacementForCell(MinecraftClient client, ClientPlayerEntity player, World world,
+                                           BlockPos cell, Direction[] anchorOrder, double reach) {
+        BlockState cellState = world.getBlockState(cell);
+        if (!cellState.isAir() && PathBlockRules.isReplaceable(cellState)) {
+            BridgeAim.Aimed aimed = BridgeAim.aimAtBlockFace(player, world, cell, reach);
+            if (aimed != null) {
+                BridgeAim.Aim aim = new BridgeAim.Aim(aimed.hit().getSide(), cell, cell);
+                if (BridgeValidator.validate(client, aim, aimed.hit()).ok()) {
+                    return new Placement(aim, aimed);
                 }
             }
         }
-        return best;
+        for (Direction dir : anchorOrder) {
+            BlockPos anchor = cell.offset(dir);
+            if (!PathBlockRules.canPlaceAgainst(world, anchor)) {
+                continue;
+            }
+            // 面法线：锚点朝向目标格的面（anchor.offset(side) == cell）
+            BridgeAim.Aim aim = new BridgeAim.Aim(dir.getOpposite(), anchor, cell);
+            BridgeAim.Aimed aimed = BridgeAim.aimAtFace(player, world, aim, reach);
+            if (aimed == null) {
+                continue;
+            }
+            if (!BridgeValidator.validate(client, aim, aimed.hit()).ok()) {
+                continue;
+            }
+            return new Placement(aim, aimed);
+        }
+        return null;
     }
+
+    /**
+     * 锚点方向尝试顺序：优先来向（路径上一步脚下的支撑块），其余水平方向，最后下方。
+     * 下方对应从低处方块顶面往上放（目标格悬空但下方有实心方块的情况）。
+     */
+    private static Direction[] bridgeAnchorOrder(ClientPlayerEntity player, BlockPos support, BlockPos prevNode) {
+        Direction prefer = null;
+        if (prevNode != null) {
+            prefer = horizontalDirectionBetween(support, prevNode.down());
+        }
+        if (prefer == null) {
+            BlockPos playerFoot = new BlockPos(
+                    MathHelper.floor(player.getX()), support.getY(), MathHelper.floor(player.getZ()));
+            prefer = horizontalDirectionBetween(support, playerFoot);
+        }
+        if (prefer == null) {
+            return ANCHOR_DIRECTIONS;
+        }
+        Direction[] out = new Direction[ANCHOR_DIRECTIONS.length];
+        out[0] = prefer;
+        int i = 1;
+        for (Direction d : ANCHOR_DIRECTIONS) {
+            if (d != prefer) {
+                out[i++] = d;
+            }
+        }
+        return out;
+    }
+
+    /** 从 {@code from} 指向 {@code to} 的主水平方向；同列返回 null。 */
+    private static Direction horizontalDirectionBetween(BlockPos from, BlockPos to) {
+        int dx = to.getX() - from.getX();
+        int dz = to.getZ() - from.getZ();
+        if (dx == 0 && dz == 0) {
+            return null;
+        }
+        if (Math.abs(dx) >= Math.abs(dz)) {
+            return dx > 0 ? Direction.EAST : Direction.WEST;
+        }
+        return dz > 0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    /**
+     * 立柱（垫脚上搭）：在自己脚下往上放一格（对齐 Baritone {@code MovementPillar}）。
+     *
+     * <ol>
+     *   <li><b>潜行</b>：Baritone 同样按 SNEAK，起步/等待时不会滑出这一列；</li>
+     *   <li><b>先瞄准脚下顶面</b>：必须在按跳跃<b>之前</b>把视角转好。
+     *       {@link SmoothAim} 有限加速，转 90° 要几十毫秒；如果等升空后才开始转，
+     *       人已经到了最高点、开始下落，等视角到位时已经不在放置窗口内；</li>
+     *   <li><b>站位对准并站稳</b>：离柱心超过 0.17 格或水平速度过大时先走回中心，不跳
+     *       （Baritone：{@code dist > 0.17} 前进，{@code flatMotion < 0.05} 才起跳）；</li>
+     *   <li><b>起跳并等脚底升到目标格之上</b>（{@code minY >= support.y + 1}）——
+     *       只有此时方块格才有空间容纳方块，否则原版会判定与玩家碰撞箱重叠；</li>
+     *   <li><b>按使用键</b>，由原版 {@code doItemUse} 放置。</li>
+     * </ol>
+     */
+    private boolean tickPlacePillar(MinecraftClient client, ClientPlayerEntity player,
+                                    BlockPos support, double reach) {
+        World world = client.world;
+
+        // ① 潜行 + 停疾跑
+        LedgeClamp.setActive(false);
+        InputArbiter.setSprinting(false);
+        setPathSneak(client, true);
+
+        if (!PathBlockRules.canWalkOn(world, support.down())) {
+            this.host.requestReplan("柱式上搭缺少支撑");
+            return true;
+        }
+        // 放置期间 execute 跳过偏离检查：掉下柱子或横向被击飞/走偏时立刻重算，
+        // 否则会带着起跳/瞄准一直等到 160 tick 放置超时才处理。
+        double supportCx = support.getX() + 0.5D;
+        double supportCz = support.getZ() + 0.5D;
+        if (MoveGeometry.pathPos(world, player).getY() < support.getY()
+                || Math.hypot(player.getX() - supportCx, player.getZ() - supportCz) > 1.25D) {
+            MoveRiskMemory.recordPlaceFailure(support);
+            this.host.requestReplan("立柱偏离");
+            return true;
+        }
+
+        // ③ 先瞄准脚下顶面。放在按跳跃之前，给平滑瞄准留出时间。
+        //
+        // 注意：立柱与搭桥的瞄准几何完全不同。
+        // 搭桥要打的是"别人那一格的侧面"，可以从远处看见；
+        // 而立柱要打的是"自己正下方那格的顶面"——站在它上面时射线只会打到自己脚底，
+        // 所以 aimAtFace 在这里几乎总是返回 null，不能指望它。
+        //
+        // 因此立柱直接用几何角度：目标点在 support.down() 的顶面中心，往下看。
+        // 这个角度起跳后依然成立（方块就在脚正下方），且是精确模式的目标，
+        // 起跳前就转好，落位瞬间即可按使用键。
+        BridgeAim.Aim aim = new BridgeAim.Aim(Direction.UP, support.down(), support);
+        BridgeAim.Aimed aimed = null;
+
+        // 脚底是可替换低方块（单层雪/高草）时，射线先打到的可能是它：
+        // 优先尝试直接瞄 support 自己的顶面，让原版替换掉。
+        BlockState supportState = world.getBlockState(support);
+        if (!supportState.isAir() && PathBlockRules.isReplaceable(supportState)) {
+            BridgeAim.Aim replaceAim = new BridgeAim.Aim(Direction.UP, support, support);
+            BridgeAim.Aimed replaceAimed = BridgeAim.aimAtFace(player, world, replaceAim, reach);
+            if (replaceAimed != null
+                    && BridgeValidator.validate(client, replaceAim, replaceAimed.hit()).ok()) {
+                aim = replaceAim;
+                aimed = replaceAimed;
+            }
+        }
+        if (aimed == null) {
+            // 几何角度：从眼睛看向 support.down() 顶面中心。
+            //
+            // 符号约定（必须和 BridgeAim.aimAtPoint 一致）：
+            //   Minecraft 的 pitch 是【正数 = 向下看】，
+            //   所以竖直分量要用 eye.y - target.y —— 目标在脚下时为正，得正 pitch。
+            //   反过来写成 target.y - eye.y 会得到负 pitch，表现为"抬头看天"。
+            //   yaw 用 atan2(eye.x - target.x, -(eye.z - target.z))，与 aimAtPoint 同式。
+            Vec3d eye = player.getEyePos();
+            double tx = support.getX() + 0.5D;
+            double ty = support.down().getY() + 1.0D;
+            double tz = support.getZ() + 0.5D;
+            double dx = eye.x - tx;          // 眼睛 - 目标
+            double dy = eye.y - ty;          // 目标在脚下 => dy > 0 => pitch > 0 => 向下看
+            double dz = eye.z - tz;
+            double flat = Math.sqrt(dx * dx + dz * dz);
+            float yaw;
+            double pitch;
+            if (flat < 0.05D) {
+                // 正站在方块中心上方：水平方向无意义，保持当前 yaw，只低头
+                yaw = player.getYaw();
+                pitch = 89.0D;
+            } else {
+                yaw = (float) Math.toDegrees(Math.atan2(dx, -dz));
+                pitch = Math.toDegrees(Math.atan2(dy, flat));
+            }
+            aimed = new BridgeAim.Aimed(yaw, (float) pitch, null);
+        }
+
+        // 立柱：必须在起跳前对准脚下顶面，是精确动作
+        SmoothAim.setPreciseTarget(aimed.yaw(), aimed.pitch());
+
+        // ③ 对准柱心并站稳：偏离中心或还有明显水平速度时先回去，不跳
+        double cx = (support.getX() + 0.5D) - player.getX();
+        double cz = (support.getZ() + 0.5D) - player.getZ();
+        double centerDist = Math.hypot(cx, cz);
+        double flatMotion = Math.hypot(player.getVelocity().x, player.getVelocity().z);
+        if (player.isOnGround() && (centerDist > 0.17D || flatMotion >= 0.06D)) {
+            if (centerDist > 0.05D) {
+                double speed = Math.min(1.0D, centerDist / 0.2D);
+                InputArbiter.setMovement((float) (cx / centerDist * speed),
+                        (float) (cz / centerDist * speed));
+            } else {
+                InputArbiter.setMovement(0.0F, 0.0F);
+            }
+            setForcedJump(client, false);
+            this.host.setStatusText("对齐垫脚位置 " + MoveGeometry.shortPos(support) + " ...");
+            return true;
+        }
+        InputArbiter.setMovement(0.0F, 0.0F);
+
+        // 视角还没转到位就继续等 —— 这就是「先瞄准」的含义
+        if (!SmoothAim.isAimed(2.0F)) {
+            this.host.setStatusText("瞄准垫脚位置 " + MoveGeometry.shortPos(support) + " ...");
+            setForcedJump(client, false);
+            return true;
+        }
+
+        // ④ 视角已就位：只在仍低于目标格时按跳跃（落地后再按，避免连续起跳）
+        if (player.getY() < support.getY() + 1.0D) {
+            setForcedJump(client, player.isOnGround());
+            this.host.setStatusText("垫脚上搭 " + MoveGeometry.shortPos(support) + " ...");
+        } else {
+            setForcedJump(client, false);
+        }
+
+        // ⑤ 等脚底升到目标格之上
+        if (player.getBoundingBox().minY < support.getY() + 1.0D) {
+            return true;
+        }
+
+        // ⑥ 按使用键（真正的放置由原版 doItemUse 完成）
+        requestPlaceWithKeys(client, player, aim, aimed);
+        return true;
+    }
+
+    /**
+     * 放置前的瞄准容差（度）。
+     *
+     * <p>放宽到 5° 是安全的：{@code requestPlaceWithKeys} 里紧接着会做
+     * {@code refreshCrosshair} 与 {@code BridgeValidator.validate}，
+     * 只有真实射线命中「目标面」才会按下使用键。
+     *
+     * <p>所以角度略差只会让本 tick 空放一次（下一 tick 继续收敛），
+     * 而不会放到错误的位置。把容差收紧到 1.5° 只会白白多等几十毫秒。
+     */
+    private static final float PLACE_AIM_TOLERANCE_DEG = 5.0F;
 
     /**
      * 平滑瞄准后用原版准星射线验证放置面，校验通过则请求按住原版使用键；
@@ -1622,7 +2032,7 @@ public final class PathExecutor {
         if (client.interactionManager == null || client.world == null) {
             return false;
         }
-        if (!SmoothAim.isAimed(1.5F)) {
+        if (!SmoothAim.isAimed(PLACE_AIM_TOLERANCE_DEG)) {
             this.host.setStatusText("瞄准方块 " + MoveGeometry.shortPos(aim.target()) + " ...");
             return false;
         }
@@ -1685,7 +2095,8 @@ public final class PathExecutor {
         if (aimed == null) {
             return;
         }
-        SmoothAim.setTarget(aimed.yaw(), aimed.pitch());
+        // 开门：精确动作
+        SmoothAim.setPreciseTarget(aimed.yaw(), aimed.pitch());
         VanillaInteraction.wantEntityAimCrosshair();
         if (!SmoothAim.isAimed(1.5F)) {
             this.host.setStatusText("瞄准门 " + MoveGeometry.shortPos(pos) + " ...");
@@ -1742,14 +2153,46 @@ public final class PathExecutor {
 
     // ---------------------------------------------------------------- 动作状态复位
 
+    /**
+     * 到达目标/结束执行后清理已经完成、但尚未被下一段执行分支复位的动作状态：
+     * 放置支撑已落地、门已打开、挖掘目标已消失。避免 {@code isSafeToCancel()} 被陈旧状态长期卡在 false，
+     * 导致挖矿到达目标后竖挖/移动永久停摆。
+     */
+    public void settleCompletedActions(MinecraftClient client, ClientPlayerEntity player) {
+        if (client == null || player == null || client.world == null) {
+            return;
+        }
+        World world = client.world;
+        if (this.state.breakingPos != null && !MoveGeometry.isSolid(world, this.state.breakingPos)) {
+            notifyBlockChanged(world, this.state.breakingPos);
+            this.breaker.reset();
+            this.state.breakingPos = null;
+            this.state.breakingTicks = 0;
+            this.state.breakingStarted = false;
+        }
+        if (this.state.openingDoorPos != null && !isClosedDoor(world.getBlockState(this.state.openingDoorPos))) {
+            this.state.openingDoorPos = null;
+            this.state.openingDoorTicks = 0;
+        }
+        settleCompletedPlacement(client, world);
+    }
+
+    private void settleCompletedPlacement(MinecraftClient client, World world) {
+        if (this.state.placingPos != null && PathBlockRules.canWalkOn(world, this.state.placingPos)) {
+            MoveRiskMemory.recordPlaceSuccess(this.state.placingPos);
+            clearPlaceState(client);
+        }
+        if (this.state.phase == ExecutionState.Phase.BREAKING && this.state.breakingPos == null) {
+            this.state.phase = ExecutionState.Phase.IDLE;
+        }
+    }
+
     /** 停掉一切正在进行的动作（挖掘、开门、放置、潜行、跳跃、疾跑），并回到 IDLE。 */
     public void stopExecutionActions(MinecraftClient client) {
         VanillaInteraction.releaseNow(client);
         this.pendingPlaceNotify = null;
+        this.breaker.reset();
         if (this.state.breakingPos != null) {
-            if (client != null && client.interactionManager != null) {
-                client.interactionManager.cancelBlockBreaking();
-            }
             this.state.breakingPos = null;
             this.state.breakingTicks = 0;
             this.state.breakingStarted = false;
@@ -1761,6 +2204,8 @@ public final class PathExecutor {
         clearPlaceState(client);
         this.state.placementRelocating = false;
         setPathSneak(client, false);
+        LedgeClamp.reset();   // 停止时撤掉边缘钳制，避免残留影响手动行走
+        SmoothAim.releasePrecise();   // 释放精确模式优先窗，否则走位瞄准会被挡 400ms
         releaseJump(client);
         this.state.phase = ExecutionState.Phase.IDLE;
         this.state.sprintRequested = false;
@@ -1777,6 +2222,8 @@ public final class PathExecutor {
             this.state.placingPillar = false;
             this.state.placingTicks = 0;
             this.state.placeCooldownTicks = 0;
+            // 放置/立柱结束：释放精确瞄准优先窗，让走位瞄准立刻可以接管下一段
+            SmoothAim.releasePrecise();
         }
     }
 

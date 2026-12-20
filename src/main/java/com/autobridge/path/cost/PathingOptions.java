@@ -30,6 +30,8 @@ public record PathingOptions(
         double placeBlockCost,
         double breakBlockAdditionalPenalty,
         double jumpPenalty,
+        double heuristicScale,
+        double waterTransitionPenalty,
         double soulSandSpeedFactor,
         MovementWeights weights) {
 
@@ -41,8 +43,10 @@ public record PathingOptions(
                 true, true, true, false,
                 3, 5,
                 ActionCosts.PLACE_BLOCK_COST,
-                ActionCosts.BREAK_ADDITIONAL_PENALTY,
-                ActionCosts.JUMP_PENALTY,
+                PathingConfig.DEFAULT_BREAK_PENALTY,
+                PathingConfig.DEFAULT_JUMP_PENALTY,
+                PathingConfig.DEFAULT_HEURISTIC_WEIGHT,
+                PathingConfig.DEFAULT_WATER_TRANSITION_PENALTY,
                 0.4D,
                 MovementWeights.defaults());
     }
@@ -71,8 +75,10 @@ public record PathingOptions(
                 Math.max(0, PathingConfig.maxFallHeight),
                 Math.max(0, PathingConfig.maxFallHeightBucket),
                 ActionCosts.PLACE_BLOCK_COST,
-                ActionCosts.BREAK_ADDITIONAL_PENALTY,
-                ActionCosts.JUMP_PENALTY,
+                PathingConfig.breakBlockAdditionalPenalty,
+                PathingConfig.jumpPenalty,
+                PathingConfig.heuristicWeight,
+                PathingConfig.waterTransitionPenalty,
                 0.4D,
                 new MovementWeights(PathingConfig.parkourWeight,
                         PathingConfig.placeWeight,

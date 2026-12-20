@@ -56,11 +56,29 @@ public final class ActionCosts {
      */
     public static final double JUMP_PENALTY = 2.0;
 
-    /** 挖掘一个方块的基础额外惩罚（tick；实际挖掘时间由方块硬度与工具决定）。 */
+    /** 旧的固定挖掘额外惩罚（兼容/离线兜底；通用寻路现由 PathingConfig.breakBlockAdditionalPenalty 配置）。 */
     public static final double BREAK_ADDITIONAL_PENALTY = 2.0;
 
-    /** 旧的固定挖掘代价（测试/无工具信息时的兜底）。 */
+    /** 旧的固定挖掘代价（测试/无工具信息时的兜底基础耗时）。 */
     public static final double BREAK_BLOCK_COST = 20.0;
+
+    /** 切换到快捷栏中最佳工具槽位的估算耗时（tick）。 */
+    public static final double TOOL_SWITCH_COST = 3.0D;
+
+    /** 重新制作/补充一件工具的估算代价（tick），按工具最大耐久均摊到每次破坏。 */
+    public static final double TOOL_REPLACEMENT_COST = 240.0D;
+
+    /** 工具只剩最后一次耐久时，破坏方块导致工具损毁的额外风险代价（tick）。 */
+    public static final double TOOL_BREAK_RISK_COST = 16.0D;
+
+    /** 破坏方块后拾取掉落物/整理背包的估算代价（tick/块）。 */
+    public static final double BREAK_DROP_COST = 2.0D;
+
+    /** 水陆切换的默认额外偏好惩罚（tick/次；实际由 PathingConfig.waterTransitionPenalty 配置）。 */
+    public static final double WATER_TRANSITION_PENALTY_DEFAULT = 10.0D;
+
+    /** 水中急转（方向变化超过 60°）的额外偏好惩罚（tick/次），用于保持游动直线。 */
+    public static final double WATER_TURN_PENALTY = 2.5D;
 
     /** 放置一个方块（垫脚/搭桥）的代价（Baritone 默认 blockPlacementPenalty）。 */
     public static final double PLACE_BLOCK_COST = 20.0;

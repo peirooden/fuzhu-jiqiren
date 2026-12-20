@@ -35,8 +35,11 @@ public final class PathMoveClassifier {
         int adx = Math.abs(dx);
         int adz = Math.abs(dz);
 
-        // 同列竖直（柱式上搭 / 向下挖）
+        // 同列竖直（水中上浮/下潜 / 柱式上搭 / 向下挖）
         if (adx == 0 && adz == 0) {
+            if (MoveGeometry.isSwimTarget(world, to)) {
+                return PathMoveType.SWIM;
+            }
             if (dy > 0) {
                 return PathMoveType.PILLAR;
             }

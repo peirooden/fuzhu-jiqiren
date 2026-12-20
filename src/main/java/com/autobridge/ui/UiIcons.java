@@ -64,6 +64,8 @@ public final class UiIcons {
             case "farm" -> GRID;
             case "elytra" -> WAYPOINT;
             case "entity" -> VIEW;
+            case "visual" -> VIEW;
+            case "supply" -> ACTIONS;
             default -> SEARCH;
         };
     }

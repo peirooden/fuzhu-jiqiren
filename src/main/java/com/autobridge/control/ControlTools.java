@@ -3,8 +3,16 @@ package com.autobridge.control;
 import com.autobridge.core.FreeCamera;
 import com.autobridge.core.SmoothAim;
 import com.autobridge.core.VanillaInteraction;
+import com.autobridge.food.AutoEat;
+import com.autobridge.food.EatConfig;
 import com.autobridge.map.ConfluxMapIntegration;
 import com.autobridge.core.OwnScreen;
+import com.autobridge.mining.MineConfig;
+import com.autobridge.mining.MineController;
+import com.autobridge.mining.MineFilter;
+import com.autobridge.mining.MineOre;
+import com.autobridge.supply.CraftingRecipeIndex;
+import com.autobridge.supply.SupplyConfig;
 import com.autobridge.path.view.ClientPathWorldView;
 import com.autobridge.path.PathController;
 import com.google.gson.JsonArray;
@@ -49,7 +57,10 @@ public final class ControlTools {
         boolean known = switch (name) {
             case "get_state", "get_inventory", "get_nearby_entities", "find_standable", "navigation_status",
                  "look", "look_at", "set_movement", "stop_movement", "jump", "navigate_to", "follow_entity",
-                 "stop_navigation", "send_chat", "stop_all", "open_panel", "close_panel", "screenshot", "ui_click",
+                 "stop_navigation", "start_mining", "stop_mining", "mining_status", "send_chat", "stop_all",
+                 "start_supply", "stop_supply", "supply_status", "supply_add_chest", "supply_add_item",
+                 "eat_status", "set_eat",
+                 "open_panel", "close_panel", "screenshot", "ui_click",
                  "ui_scroll", "ui_drag", "minimap_action" -> true;
             default -> false;
         };
@@ -64,11 +75,11 @@ public final class ControlTools {
 
         boolean readOnly = switch (name) {
             case "get_state", "get_inventory", "get_nearby_entities", "find_standable", "navigation_status",
-                 "screenshot" -> true;
+                 "mining_status", "supply_status", "eat_status", "screenshot" -> true;
             default -> false;
         };
-        boolean stopTool = name.equals("stop_movement") || name.equals("stop_navigation") || name.equals("stop_all")
-                || name.equals("close_panel");
+        boolean stopTool = name.equals("stop_movement") || name.equals("stop_navigation") || name.equals("stop_mining")
+                || name.equals("stop_supply") || name.equals("stop_all") || name.equals("close_panel");
         if (!readOnly && !stopTool) {
             if (ControlBridge.isPaused()) {
                 throw new ToolException("AI 控制已暂停（在游戏内按 K 恢复）");
@@ -101,6 +112,22 @@ public final class ControlTools {
                 Services.pathing().stop("AI 停止寻路");
                 yield navigationJson();
             }
+            case "start_mining" -> startMining(client, player, world, args);
+            case "stop_mining" -> {
+                Services.pathing().stop("AI 停止挖掘");
+                yield miningJson();
+            }
+            case "mining_status" -> miningJson();
+            case "start_supply" -> startSupply(client, player, world);
+            case "stop_supply" -> {
+                Services.pathing().stop("AI 停止自动补给");
+                yield supplyJson(player);
+            }
+            case "supply_status" -> supplyJson(player);
+            case "supply_add_chest" -> supplyAddChest(world, args);
+            case "supply_add_item" -> supplyAddItem(args);
+            case "eat_status" -> eatJson(player);
+            case "set_eat" -> setEat(args);
             case "send_chat" -> sendChat(player, args);
             case "stop_all" -> stopAll(client);
             case "open_panel" -> openPanel(client, args);
@@ -158,6 +185,9 @@ public final class ControlTools {
         out.add("screen", screen);
 
         out.add("navigation", navigationJson());
+        out.add("mining", miningJson());
+        out.add("supply", supplyJson(player));
+        out.add("auto_eat", eatJson(player));
         out.add("minimap", ConfluxMapIntegration.statsJson());
         out.add("direct_movement", movementJson());
         out.add("auto_bridge", autoBridgeJson());
@@ -341,6 +371,61 @@ public final class ControlTools {
         return out;
     }
 
+    private static JsonObject startMining(MinecraftClient client, ClientPlayerEntity player, ClientWorld world,
+                                          JsonObject args) throws ToolException {
+        int centerX = hasNumber(args, "x") ? MathHelper.floor(requireDouble(args, "x")) : player.getBlockX();
+        int centerZ = hasNumber(args, "z") ? MathHelper.floor(requireDouble(args, "z")) : player.getBlockZ();
+        int centerY = hasNumber(args, "y") ? MathHelper.floor(requireDouble(args, "y")) : player.getBlockY();
+        int bottom = world.getBottomY();
+        int topExclusive = bottom + world.getHeight();
+        if (centerY < bottom || centerY >= topExclusive) {
+            throw new ToolException("中心高度超出世界范围：" + centerY);
+        }
+        int radius = (int) clamp(optionalInt(args, "radius", MineConfig.radius),
+                MineConfig.MIN_RADIUS, MineConfig.MAX_RADIUS);
+        MineFilter.Mode mode = MineConfig.mode;
+        if (args.has("mode")) {
+            String raw = args.get("mode").getAsString();
+            MineFilter.Mode parsed = MineFilter.Mode.tryParse(raw);
+            if (parsed == null) {
+                throw new ToolException("无效的 mode：" + raw + "（可用 ores / all）");
+            }
+            mode = parsed;
+        }
+        boolean collectDrops = args.has("collect_drops")
+                ? args.get("collect_drops").getAsBoolean()
+                : MineConfig.collectDrops;
+        MineFilter filter;
+        if (args.has("ores") && args.get("ores").isJsonArray()) {
+            java.util.EnumSet<MineOre> set = java.util.EnumSet.noneOf(MineOre.class);
+            for (JsonElement el : args.getAsJsonArray("ores")) {
+                if (!el.isJsonPrimitive()) {
+                    throw new ToolException("ores 数组只能包含矿种 id 字符串");
+                }
+                MineOre ore = MineOre.tryParse(el.getAsString());
+                if (ore == null) {
+                    throw new ToolException("未知矿种：" + el.getAsString());
+                }
+                set.add(ore);
+            }
+            filter = MineFilter.ofOres(set);
+        } else {
+            filter = MineFilter.of(mode, MineConfig.selectedOres);
+        }
+        AiControl.clearIntent(client);
+        if (FreeCamera.isActive()) {
+            FreeCamera.exit(client);
+        }
+        if (!PathController.INSTANCE.startMining(new BlockPos(centerX, centerY, centerZ), radius,
+                filter, collectDrops)) {
+            throw new ToolException(PathController.INSTANCE.getStatusText());
+        }
+        if (client.currentScreen instanceof OwnScreen) {
+            client.setScreen(null);
+        }
+        return miningJson();
+    }
+
     private static JsonObject followEntity(MinecraftClient client, ClientPlayerEntity player, ClientWorld world,
                                           JsonObject args) throws ToolException {
         int entityId = requireInt(args, "entity_id");
@@ -363,7 +448,7 @@ public final class ControlTools {
             FreeCamera.exit(client);
         }
         int page = optionalInt(args, "page", 0);
-        if (page < 0 || page > 5) {
+        if (page < 0 || page > 7) {
             page = 0;
         }
         if (page == 5) {
@@ -537,6 +622,176 @@ public final class ControlTools {
         nav.addProperty("path_points", path == null ? 0 : path.size());
         nav.addProperty("path_index", c.getPathIndex());
         return nav;
+    }
+
+    private static JsonObject miningJson() {
+        PathController c = PathController.INSTANCE;
+        MineController.Progress p = c.getMiningProgress();
+        JsonObject out = new JsonObject();
+        out.addProperty("active", c.isMining());
+        out.addProperty("busy", c.isBusy());
+        out.addProperty("task", c.getTaskLabel());
+        out.addProperty("status", c.getStatusText());
+        out.addProperty("mode", MineConfig.mode.id());
+        JsonArray ores = new JsonArray();
+        for (MineOre ore : MineConfig.selectedOres) {
+            ores.add(ore.id());
+        }
+        out.add("ores", ores);
+        if (p != null) {
+            out.addProperty("state", p.state() == null ? "IDLE" : p.state().name());
+            out.addProperty("done", p.done());
+            out.addProperty("note", p.note() == null ? "" : p.note());
+            if (p.area() != null) {
+                JsonObject a = new JsonObject();
+                a.addProperty("min_x", p.area().minX());
+                a.addProperty("min_y", p.area().minY());
+                a.addProperty("min_z", p.area().minZ());
+                a.addProperty("max_x", p.area().maxX());
+                a.addProperty("max_y", p.area().maxY());
+                a.addProperty("max_z", p.area().maxZ());
+                out.add("area", a);
+            }
+            out.addProperty("scanning", p.scanning());
+            out.addProperty("scan_progress", p.scanProgress());
+            out.addProperty("discovered", p.discovered());
+            out.addProperty("mined", p.mined());
+            out.addProperty("queued", p.queued());
+            out.addProperty("failures", p.failures());
+            if (p.targetBlock() != null) {
+                JsonObject t = new JsonObject();
+                t.addProperty("x", p.targetBlock().getX());
+                t.addProperty("y", p.targetBlock().getY());
+                t.addProperty("z", p.targetBlock().getZ());
+                out.add("target_block", t);
+            }
+            if (p.targetDrop() != null) {
+                JsonObject t = new JsonObject();
+                t.addProperty("x", p.targetDrop().getX());
+                t.addProperty("y", p.targetDrop().getY());
+                t.addProperty("z", p.targetDrop().getZ());
+                out.add("target_drop", t);
+            }
+        }
+        return out;
+    }
+
+    private static JsonObject supplyJson(ClientPlayerEntity player) {
+        PathController c = PathController.INSTANCE;
+        JsonObject out = new JsonObject();
+        out.addProperty("active", c.isSupplying());
+        out.addProperty("busy", c.isBusy());
+        out.addProperty("task", c.getTaskLabel());
+        out.addProperty("status", c.getStatusText());
+        JsonArray chests = new JsonArray();
+        for (SupplyConfig.SupplyChest chest : SupplyConfig.CHESTS) {
+            JsonObject o = new JsonObject();
+            o.addProperty("dimension", chest.dimension());
+            o.addProperty("x", chest.pos().getX());
+            o.addProperty("y", chest.pos().getY());
+            o.addProperty("z", chest.pos().getZ());
+            chests.add(o);
+        }
+        out.add("chests", chests);
+        JsonArray items = new JsonArray();
+        for (SupplyConfig.SupplyItem it : SupplyConfig.ITEMS) {
+            JsonObject o = new JsonObject();
+            o.addProperty("item", Registries.ITEM.getId(it.item()).toString());
+            o.addProperty("target", it.count());
+            items.add(o);
+        }
+        out.add("items", items);
+        return out;
+    }
+
+    private static JsonObject startSupply(MinecraftClient client, ClientPlayerEntity player, ClientWorld world)
+            throws ToolException {
+        AiControl.clearIntent(client);
+        if (FreeCamera.isActive()) {
+            FreeCamera.exit(client);
+        }
+        SupplyConfig.load();
+        if (!PathController.INSTANCE.startSupply()) {
+            throw new ToolException(PathController.INSTANCE.getStatusText());
+        }
+        return supplyJson(player);
+    }
+
+    private static JsonObject supplyAddChest(ClientWorld world, JsonObject args) throws ToolException {
+        int x = requireInt(args, "x");
+        int y = requireInt(args, "y");
+        int z = requireInt(args, "z");
+        BlockPos pos = new BlockPos(x, y, z);
+        var state = world.getBlockState(pos);
+        if (!(state.isOf(net.minecraft.block.Blocks.CHEST)
+                || state.isOf(net.minecraft.block.Blocks.TRAPPED_CHEST)
+                || state.isOf(net.minecraft.block.Blocks.BARREL))) {
+            throw new ToolException("该坐标不是箱子/陷阱箱/木桶");
+        }
+        String dim = world.getRegistryKey().getValue().toString();
+        boolean added = SupplyConfig.addChest(dim, pos);
+        SupplyConfig.load();
+        JsonObject out = new JsonObject();
+        out.addProperty("added", added);
+        out.addProperty("chests", SupplyConfig.CHESTS.size());
+        return out;
+    }
+
+    private static JsonObject supplyAddItem(JsonObject args) throws ToolException {
+        String raw = requireString(args, "item");
+        net.minecraft.item.Item item = CraftingRecipeIndex.itemFromId(raw);
+        if (item == null) {
+            throw new ToolException("未知物品：" + raw);
+        }
+        int count = optionalInt(args, "count", SupplyConfig.defaultCount(item));
+        count = SupplyConfig.clampCount(count);
+        boolean added = SupplyConfig.addItem(item, count);
+        if (!added) {
+            for (int i = 0; i < SupplyConfig.ITEMS.size(); i++) {
+                if (SupplyConfig.ITEMS.get(i).item() == item) {
+                    SupplyConfig.setItemCount(i, count);
+                    break;
+                }
+            }
+        }
+        JsonObject out = new JsonObject();
+        out.addProperty("added", added);
+        out.addProperty("item", raw);
+        out.addProperty("target", count);
+        out.addProperty("items", SupplyConfig.ITEMS.size());
+        return out;
+    }
+
+    private static JsonObject eatJson(ClientPlayerEntity player) {
+        JsonObject out = new JsonObject();
+        out.addProperty("enabled", EatConfig.enabled);
+        out.addProperty("threshold", EatConfig.threshold);
+        out.addProperty("allow_harmful", EatConfig.allowHarmful);
+        out.addProperty("allow_inventory_swap", EatConfig.allowInventorySwap);
+        out.addProperty("busy", AutoEat.INSTANCE.isBusy());
+        if (player != null) {
+            out.addProperty("food", player.getHungerManager().getFoodLevel());
+            out.addProperty("saturation", player.getHungerManager().getSaturationLevel());
+        }
+        return out;
+    }
+
+    private static JsonObject setEat(JsonObject args) throws ToolException {
+        if (args.has("enabled")) {
+            EatConfig.enabled = optionalBool(args, "enabled", EatConfig.enabled);
+        }
+        if (args.has("threshold")) {
+            EatConfig.threshold = EatConfig.clamp(optionalInt(args, "threshold", EatConfig.threshold),
+                    EatConfig.MIN_THRESHOLD, EatConfig.MAX_THRESHOLD);
+        }
+        if (args.has("allow_harmful")) {
+            EatConfig.allowHarmful = optionalBool(args, "allow_harmful", EatConfig.allowHarmful);
+        }
+        if (args.has("allow_inventory_swap")) {
+            EatConfig.allowInventorySwap = optionalBool(args, "allow_inventory_swap", EatConfig.allowInventorySwap);
+        }
+        EatConfig.save();
+        return eatJson(MinecraftClient.getInstance().player);
     }
 
     private static JsonObject movementJson() {

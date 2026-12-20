@@ -4,9 +4,18 @@ import com.autobridge.config.BridgeConfig;
 import com.autobridge.config.ControlBridgeConfig;
 import com.autobridge.config.PathingConfig;
 import com.autobridge.core.FreeCamera;
+import com.autobridge.food.EatConfig;
 import com.autobridge.map.ConfluxMapIntegration;
 import com.autobridge.map.MapSettings;
+import com.autobridge.mining.MineConfig;
+import com.autobridge.mining.MineFilter;
+import com.autobridge.mining.MineOre;
 import com.autobridge.path.PathController;
+import com.autobridge.path.movement.MoveGeometry;
+import com.autobridge.supply.CraftingRecipeIndex;
+import com.autobridge.supply.SupplyPage;
+import com.autobridge.visual.VisualConfig;
+import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
@@ -18,6 +27,9 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.SpawnGroup;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
 import net.minecraft.text.Text;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
@@ -25,10 +37,18 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import org.lwjgl.glfw.GLFW;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -41,7 +61,7 @@ import com.autobridge.api.ControlStatusHolder;
  * <p>页面：寻路 / 实体追踪 / 自由相机 / 功能模块 / 设置。面板继承 {@link AbScreen}，
  * 打开时不会暂停单人游戏，寻路执行器也会继续 tick。</p>
  */
-public class PathingPanelScreen extends AbScreen {
+public class PathingPanelScreen extends AbScreen implements SupplyPage.Host {
 
     private static final int PAGE_GOTO = 0;
     private static final int PAGE_ENTITIES = 1;
@@ -49,25 +69,30 @@ public class PathingPanelScreen extends AbScreen {
     private static final int PAGE_MODULES = 3;
     private static final int PAGE_SETTINGS = 4;
     private static final int PAGE_MAP = 5;
-    private static final int PAGE_COUNT = 6;
+    private static final int PAGE_MINING = 6;
+    private static final int PAGE_SUPPLY = 7;
+    private static final int PAGE_COUNT = 8;
 
     public static final int TAB_GOTO = PAGE_GOTO;
     public static final int TAB_FOLLOW = PAGE_ENTITIES;
     public static final int TAB_SETTINGS = PAGE_SETTINGS;
     public static final int TAB_MAP = PAGE_MAP;
+    public static final int TAB_MINING = PAGE_MINING;
 
-    private static final int[] NAV_ORDER = {PAGE_GOTO, PAGE_MAP, PAGE_ENTITIES, PAGE_CAMERA, PAGE_MODULES, PAGE_SETTINGS};
+    private static final int[] NAV_ORDER = {PAGE_GOTO, PAGE_MAP, PAGE_ENTITIES, PAGE_CAMERA, PAGE_MODULES, PAGE_MINING, PAGE_SUPPLY, PAGE_SETTINGS};
 
-    private static final String[] PAGE_TITLES = {"寻路", "实体追踪", "自由相机", "功能模块", "设置", "地图"};
+    private static final String[] PAGE_TITLES = {"寻路", "实体追踪", "自由相机", "功能模块", "设置", "地图", "区域挖掘", "自动补给"};
     private static final String[] PAGE_SUBS = {
             "目标坐标、路径状态与移动规则",
             "附近实体列表，无需准心即可选择跟随",
             "自由相机选点与视角控制",
             "未来功能入口，统一从这里扩展",
             "寻路参数、数值范围与操作提示",
-            "全屏地图（M 打开）"
+            "全屏地图（M 打开）",
+            "按矿种自由组合、挖掘范围与自动启动",
+            "标记补给箱、补给清单与自动拿取/合成"
     };
-    private static final String[] NAV_BADGES = {"寻", "实", "相", "模", "设", "图"};
+    private static final String[] NAV_BADGES = {"寻", "实", "相", "模", "设", "图", "挖", "补"};
     private static final String[] RANGE_STEPS = {"16", "32", "64", "128"};
     private static final String[] FILTER_LABELS = {"全部", "敌对", "友好", "玩家", "其他"};
     private static final String[] DIR_ARROWS = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
@@ -80,10 +105,13 @@ public class PathingPanelScreen extends AbScreen {
     private final UiTextField yField = new UiTextField("", "Y");
     private final UiTextField zField = new UiTextField("", "Z");
     private final UiTextField entitySearch = new UiTextField("", "搜索实体名称或类型…");
+    private final SupplyPage supplyPage = new SupplyPage();
 
     private final int[] pageScroll = new int[PAGE_COUNT];
     private final List<Hit> globalHits = new ArrayList<>();
     private final List<Hit> pageHits = new ArrayList<>();
+    private final List<SliderHit> sliderHits = new ArrayList<>();
+    private SliderHit activeSlider;
 
     private int page;
     private boolean initializedFields;
@@ -133,6 +161,14 @@ public class PathingPanelScreen extends AbScreen {
                           Supplier<Double> get, Consumer<Double> set) {
     }
 
+    private record SliderOpt(String label, double min, double max, double step, boolean integer,
+                             Supplier<Double> get, Consumer<Double> set, Runnable save) {
+    }
+
+    private record SliderHit(SliderOpt opt, int hitX, int hitY, int hitW, int hitH,
+                             int trackX, int trackW) {
+    }
+
     public PathingPanelScreen(Screen parent) {
         this(parent, PAGE_GOTO);
     }
@@ -153,11 +189,13 @@ public class PathingPanelScreen extends AbScreen {
     @Override
     protected void init() {
         super.init();
+        activeSlider = null;
         if (!initializedFields && this.client != null && this.client.player != null) {
             ClientPlayerEntity p = this.client.player;
-            xField.setText(Integer.toString(p.getBlockX()));
-            yField.setText(Integer.toString(p.getBlockY()));
-            zField.setText(Integer.toString(p.getBlockZ()));
+            BlockPos pos = MoveGeometry.pathPos(this.client.world, p);
+            xField.setText(Integer.toString(pos.getX()));
+            yField.setText(Integer.toString(pos.getY()));
+            zField.setText(Integer.toString(pos.getZ()));
             initializedFields = true;
         }
         globalHits.clear();
@@ -178,8 +216,19 @@ public class PathingPanelScreen extends AbScreen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (button == 1) {
+            if (page == PAGE_SUPPLY
+                    && supplyPage.handleRightClick(this, mouseX, mouseY, viewTop, viewBottom)) {
+                return true;
+            }
+            return super.mouseClicked(mouseX, mouseY, button);
+        }
         if (button != 0) {
             return super.mouseClicked(mouseX, mouseY, button);
+        }
+        if (page == PAGE_SUPPLY && supplyPage.mouseClicked(this, mouseX, mouseY, button,
+                viewTop, viewBottom, contentX, contentW, inView(mouseX, mouseY))) {
+            return true;
         }
         if (page == PAGE_GOTO && inView(mouseX, mouseY)) {
             if (xField.mouseClicked(mouseX, mouseY) || yField.mouseClicked(mouseX, mouseY)
@@ -195,6 +244,16 @@ public class PathingPanelScreen extends AbScreen {
         blurFields();
 
         if (inView(mouseX, mouseY)) {
+            for (int i = sliderHits.size() - 1; i >= 0; i--) {
+                SliderHit slider = sliderHits.get(i);
+                if (mouseY >= viewTop && mouseY <= viewBottom
+                        && UiDraw.inRect(mouseX, mouseY, slider.hitX(), slider.hitY(),
+                                slider.hitW(), slider.hitH())) {
+                    activeSlider = slider;
+                    applySliderAt(slider, mouseX);
+                    return true;
+                }
+            }
             for (int i = pageHits.size() - 1; i >= 0; i--) {
                 Hit hit = pageHits.get(i);
                 if (mouseY >= hit.clipTop && mouseY <= hit.clipBottom
@@ -232,6 +291,26 @@ public class PathingPanelScreen extends AbScreen {
     }
 
     @Override
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
+        if (button == 0 && activeSlider != null) {
+            applySliderAt(activeSlider, mouseX);
+            return true;
+        }
+        return super.mouseDragged(mouseX, mouseY, button, deltaX, deltaY);
+    }
+
+    @Override
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (button == 0 && activeSlider != null) {
+            applySliderAt(activeSlider, mouseX);
+            activeSlider.opt().save().run();
+            activeSlider = null;
+            return true;
+        }
+        return super.mouseReleased(mouseX, mouseY, button);
+    }
+
+    @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
         if (awaitingBridgeKey) {
             awaitingBridgeKey = false;
@@ -241,6 +320,9 @@ public class PathingPanelScreen extends AbScreen {
             } else {
                 showNotice("已取消专用按键绑定");
             }
+            return true;
+        }
+        if (page == PAGE_SUPPLY && supplyPage.keyPressed(this, keyCode, scanCode, modifiers)) {
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
@@ -280,6 +362,12 @@ public class PathingPanelScreen extends AbScreen {
     }
 
     private UiTextField focusedField() {
+        if (page == PAGE_SUPPLY) {
+            UiTextField field = supplyPage.focusedField();
+            if (field != null) {
+                return field;
+            }
+        }
         if (page == PAGE_GOTO) {
             if (xField.isFocused()) return xField;
             if (yField.isFocused()) return yField;
@@ -300,6 +388,7 @@ public class PathingPanelScreen extends AbScreen {
         yField.setFocused(false);
         zField.setFocused(false);
         entitySearch.setFocused(false);
+        supplyPage.blurFields();
         awaitingBridgeKey = false;
     }
 
@@ -332,6 +421,7 @@ public class PathingPanelScreen extends AbScreen {
         TextRenderer tr = this.textRenderer;
         globalHits.clear();
         pageHits.clear();
+        sliderHits.clear();
         int margin = this.width < 560 ? 5 : 9;
         winX = margin;
         winY = margin;
@@ -366,6 +456,8 @@ public class PathingPanelScreen extends AbScreen {
                 case PAGE_GOTO -> renderGotoPage(ctx, tr, mouseX, mouseY);
                 case PAGE_CAMERA -> renderCameraPage(ctx, tr, mouseX, mouseY);
                 case PAGE_MODULES -> renderModulesPage(ctx, tr, mouseX, mouseY);
+                case PAGE_MINING -> renderMiningPage(ctx, tr, mouseX, mouseY);
+                case PAGE_SUPPLY -> renderSupplyPage(ctx, tr, mouseX, mouseY);
                 case PAGE_SETTINGS -> renderSettingsPage(ctx, tr, mouseX, mouseY);
                 default -> {
                 }
@@ -373,7 +465,6 @@ public class PathingPanelScreen extends AbScreen {
             UiDraw.unscissor(ctx);
             drawPageScrollbar(ctx, pageScroll[page], pageScrollMax[page]);
         }
-        renderNotice(ctx, tr, footerH);
     }
 
     private final int[] pageScrollMax = new int[PAGE_COUNT];
@@ -395,13 +486,23 @@ public class PathingPanelScreen extends AbScreen {
         ctx.drawText(tr, UiDraw.trim(tr, "自动搭路控制台", Math.max(24, sw - 52)),
                 bx + 30, by + 14, UiTheme.MUTED, false);
 
+        int profileH = 50;
+        int profileTop = sy + sh - profileH - 10;
         int navY = sy + 55;
+        int navStep = 34;
+        int navH = 30;
+        if (navY + NAV_ORDER.length * navStep > profileTop - 4) {
+            navY = sy + 44;
+            int available = Math.max(NAV_ORDER.length * 16, profileTop - 4 - navY);
+            navStep = Math.max(16, available / NAV_ORDER.length);
+            navH = Math.max(14, Math.min(26, navStep - 2));
+        }
         for (int n = 0; n < NAV_ORDER.length; n++) {
             final int i = NAV_ORDER[n];
             int nx = sx + 8;
-            int ny = navY + n * 34;
+            int ny = navY + n * navStep;
             int nw = sw - 16;
-            int nh = 30;
+            int nh = navH;
             boolean hovered = UiDraw.inRect(mouseX, mouseY, nx, ny, nw, nh);
             float selected = anim.update("nav:" + i, page == i ? 1.0F : 0.0F);
             float hover = anim.update("navh:" + i, hovered ? 1.0F : 0.0F);
@@ -409,14 +510,20 @@ public class PathingPanelScreen extends AbScreen {
                     UiTheme.ACCENT_DIM, selected);
             UiDraw.roundedRect(ctx, nx, ny, nw, nh, 7, bg);
             if (selected > 0.5F) {
-                UiDraw.roundedRect(ctx, nx, ny + 7, 3, 16, 2, UiTheme.ACCENT);
+                int barH = Math.max(8, Math.min(16, nh - 6));
+                UiDraw.roundedRect(ctx, nx, ny + (nh - barH) / 2, 3, barH, 2, UiTheme.ACCENT);
             }
+            int badge = Math.max(12, Math.min(22, nh - 2));
+            int badgeX = nx + (nh >= 26 ? 8 : 6);
+            int badgeY = ny + (nh - badge) / 2;
             int badgeBg = UiDraw.blend(UiTheme.ACCENT_DIM, UiTheme.ACCENT, selected * 0.92F);
-            UiDraw.roundedRect(ctx, nx + 8, ny + 4, 22, 22, 6, badgeBg);
+            UiDraw.roundedRect(ctx, badgeX, badgeY, badge, badge, badge >= 18 ? 6 : 4, badgeBg);
             int iconColor = UiDraw.blend(UiTheme.ACCENT, 0xFFFFFFFF, selected * 0.92F);
-            UiIcons.draw(ctx, navIcon(i), nx + 12, ny + 8, 14, iconColor);
+            int iconSize = Math.max(8, Math.min(14, badge - 4));
+            UiIcons.draw(ctx, navIcon(i), badgeX + (badge - iconSize) / 2,
+                    badgeY + (badge - iconSize) / 2, iconSize, iconColor);
             int fg = UiDraw.blend(UiTheme.MUTED, UiTheme.ACCENT, Math.max(selected, hover * 0.55F));
-            ctx.drawText(tr, PAGE_TITLES[i], nx + 36, ny + 11, fg, false);
+            ctx.drawText(tr, PAGE_TITLES[i], badgeX + badge + 6, ny + (nh - 8) / 2, fg, false);
 
             addGlobalHit(nx, ny, nw, nh, () -> {
                 blurFields();
@@ -430,9 +537,9 @@ public class PathingPanelScreen extends AbScreen {
         }
 
         // 底部 profile 卡
-        int ph = 50;
+        int ph = profileH;
         int px = sx + 9;
-        int py = sy + sh - ph - 10;
+        int py = profileTop;
         int pw = sw - 18;
         UiDraw.roundedRect(ctx, px, py, pw, ph, 7, UiTheme.CARD);
         UiDraw.roundedRect(ctx, px, py, pw, ph, 7, UiTheme.BORDER);
@@ -504,29 +611,19 @@ public class PathingPanelScreen extends AbScreen {
     private void renderFooter(DrawContext ctx, TextRenderer tr, int footerH) {
         int lineY = winY + winH - footerH;
         ctx.fill(contentX, lineY, contentX + contentW + 7, lineY + 1, UiTheme.BORDER);
-        String hint = "] 面板 · V 准心前往 · Z 停止 · F4 自由相机 · M 地图 · K AI 暂停";
+        boolean showNotice = notice != null && !notice.isEmpty() && System.currentTimeMillis() <= noticeUntil;
+        String hint = showNotice
+                ? notice
+                : "] 面板 · V 准心前往 · Z 停止 · F4 自由相机 · M 地图 · K AI 暂停";
+        int hintColor = showNotice ? UiTheme.ACCENT : UiTheme.MUTED;
         String right = "Curve Studio UI · Fabric 1.21.1";
         int rw = tr.getWidth(right);
         if (contentW >= rw + 180) {
-            ctx.drawText(tr, UiDraw.trim(tr, hint, contentW - rw - 12), contentX + 1, lineY + 7, UiTheme.MUTED, false);
+            ctx.drawText(tr, UiDraw.trim(tr, hint, contentW - rw - 12), contentX + 1, lineY + 7, hintColor, false);
             ctx.drawText(tr, right, contentX + contentW - rw, lineY + 7, UiTheme.MUTED, false);
         } else {
-            ctx.drawText(tr, UiDraw.trim(tr, hint, contentW), contentX + 1, lineY + 7, UiTheme.MUTED, false);
+            ctx.drawText(tr, UiDraw.trim(tr, hint, contentW), contentX + 1, lineY + 7, hintColor, false);
         }
-    }
-
-    private void renderNotice(DrawContext ctx, TextRenderer tr, int footerH) {
-        if (notice == null || notice.isEmpty() || System.currentTimeMillis() > noticeUntil) {
-            return;
-        }
-        String text = UiDraw.trim(tr, notice, Math.max(120, contentW - 20));
-        int w = tr.getWidth(text) + 22;
-        int h = 22;
-        int x = contentX + (contentW - w) / 2;
-        int y = winY + winH - footerH - h - 8;
-        UiDraw.shadow(ctx, x, y, w, h, 11);
-        UiDraw.roundedRect(ctx, x, y, w, h, 11, UiTheme.ACCENT);
-        ctx.drawText(tr, text, x + 11, y + 7, 0xFFFFFFFF, false);
     }
 
     // ------------------------------------------------------------------ page: goto
@@ -657,9 +754,10 @@ public class PathingPanelScreen extends AbScreen {
             return;
         }
         ClientPlayerEntity p = client.player;
-        xField.setText(Integer.toString(p.getBlockX()));
-        yField.setText(Integer.toString(p.getBlockY()));
-        zField.setText(Integer.toString(p.getBlockZ()));
+        BlockPos pos = MoveGeometry.pathPos(client.world, p);
+        xField.setText(Integer.toString(pos.getX()));
+        yField.setText(Integer.toString(pos.getY()));
+        zField.setText(Integer.toString(pos.getZ()));
         showNotice("已填入当前玩家坐标");
     }
 
@@ -1131,15 +1229,259 @@ public class PathingPanelScreen extends AbScreen {
             }
             y += cardH + 8;
         }
-        y += 4;
         pageScrollMax[PAGE_MODULES] = Math.max(0, y + pageScroll[PAGE_MODULES] - viewBottom);
         pageScroll[PAGE_MODULES] = clamp(pageScroll[PAGE_MODULES], 0, pageScrollMax[PAGE_MODULES]);
+    }
+
+    /** 独立的「区域挖掘」页：矿种多选/自由组合、全部方块模式、范围设置与启动。 */
+    private void renderMiningPage(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY) {
+        int x = contentX;
+        int w = contentW;
+        int pad = 12;
+        int y = viewTop - pageScroll[PAGE_MINING] + 4;
+        int innerW = w - pad * 2;
+        PathController controller = PathController.INSTANCE;
+        boolean running = controller.isMining();
+        boolean allMode = MineConfig.mode == MineFilter.Mode.ALL;
+        MineOre[] ores = MineOre.values();
+        int cols = innerW >= 430 ? 4 : (innerW >= 250 ? 3 : 2);
+        int rows = (ores.length + cols - 1) / cols;
+        int chipH = 32;
+        int gap = 6;
+        int oreCardH = 28 + 27 + rows * (chipH + gap) + 28 + 14 + 6;
+        UiDraw.card(ctx, x, y, w, oreCardH);
+        UiDraw.cardTitle(ctx, tr, UiIcons.MEASURE, x + pad, y + 9, "挖掘目标");
+        int ry = y + 28;
+
+        drawToggleCell(ctx, tr, mouseX, mouseY, x + pad, ry, innerW, 22,
+                "全部方块模式（不按矿种筛选，石头/泥土等也挖）", "mine:allmode", allMode, () -> {
+                    MineConfig.toggleAllBlocksMode();
+                    showNotice(MineConfig.mode == MineFilter.Mode.ALL ? "已切换：全部方块模式" : "已切换：按所选矿种挖掘");
+                });
+        ry += 27;
+
+        int colW = Math.max(70, (innerW - gap * (cols - 1)) / cols);
+        for (int i = 0; i < ores.length; i++) {
+            MineOre ore = ores[i];
+            boolean selected = MineConfig.selectedOres.contains(ore) && !allMode;
+            int cx = x + pad + (i % cols) * (colW + gap);
+            int cy = ry + (i / cols) * (chipH + gap);
+            boolean hovered = UiDraw.inRect(mouseX, mouseY, cx, cy, colW, chipH);
+            float hov = anim.update("mineore:" + ore.id(), hovered ? 1.0F : 0.0F);
+            int baseFill = selected ? UiTheme.ACCENT_DIM : UiTheme.CARD_ALT;
+            int fill = UiDraw.blend(baseFill, UiTheme.ACCENT, hov * (selected ? 0.2F : 0.12F));
+            int border = selected ? UiTheme.ACCENT
+                    : UiDraw.blend(UiTheme.BORDER, UiTheme.BORDER_STRONG, hov);
+            UiDraw.roundedRect(ctx, cx, cy, colW, chipH, 7, border);
+            UiDraw.roundedRect(ctx, cx + 1, cy + 1, colW - 2, chipH - 2, 6, fill);
+            ctx.drawItem(new ItemStack(ore.icon()), cx + 7, cy + 8);
+            String label = UiDraw.trim(tr, ore.label(), Math.max(20, colW - 34));
+            int fg = selected ? UiTheme.ACCENT : (allMode ? UiTheme.MUTED : UiTheme.TEXT);
+            ctx.drawText(tr, label, cx + 26, cy + (chipH - 8) / 2, fg, false);
+            addPageHit(cx, cy, colW, chipH, () -> {
+                if (MineConfig.mode == MineFilter.Mode.ALL) {
+                    MineConfig.setMode(MineFilter.Mode.ORES);
+                    MineConfig.selectOnlyOre(ore);
+                    showNotice("已切回矿石模式，仅选中：" + ore.label());
+                } else {
+                    MineConfig.toggleOre(ore);
+                }
+            });
+        }
+        ry += rows * (chipH + gap);
+
+        drawGhostButton(ctx, tr, "mine:oresall", x + pad, ry, 76, 22, "全选矿种", mouseX, mouseY, () -> {
+            MineConfig.setMode(MineFilter.Mode.ORES);
+            MineConfig.selectAllOres();
+            showNotice("已选中全部矿种");
+        });
+        drawGhostButton(ctx, tr, "mine:oreclear", x + pad + 82, ry, 56, 22, "清空", mouseX, mouseY, () -> {
+            MineConfig.clearOres();
+            showNotice("已清空矿种选择");
+        });
+        String selInfo = allMode ? "当前：全部方块模式"
+                : "已选 " + MineConfig.selectedOres.size() + "/" + ores.length + " 种矿";
+        ctx.drawText(tr, UiDraw.trim(tr, selInfo, Math.max(30, innerW - 150)),
+                x + pad + 148, ry + 7, allMode ? UiTheme.ACCENT : UiTheme.MUTED, false);
+        ry += 22 + 6;
+        String hint = allMode
+                ? "全部方块模式会挖范围内所有可挖方块；点任意矿种可切回矿石模式并单独选中它。"
+                : "点矿种可单选/多选自由组合，再点一次取消；也可用下方按钮全选或清空。";
+        ctx.drawText(tr, UiDraw.trim(tr, hint, innerW), x + pad, ry, UiTheme.MUTED, false);
+
+        int rangeY = y + oreCardH + 8;
+        NumOpt[] nums = {
+                new NumOpt("水平半径（格）", MineConfig.MIN_RADIUS, MineConfig.MAX_RADIUS, 2, true,
+                        () -> (double) MineConfig.radius,
+                        v -> {
+                            MineConfig.radius = (int) Math.round(v);
+                            MineConfig.save();
+                        }),
+                new NumOpt("就近水平容差（格）", MineConfig.MIN_TARGET_TOLERANCE_XZ,
+                        MineConfig.MAX_TARGET_TOLERANCE_XZ, 1, true,
+                        () -> (double) MineConfig.targetToleranceXZ,
+                        v -> {
+                            MineConfig.targetToleranceXZ = (int) Math.round(v);
+                            MineConfig.save();
+                        }),
+                new NumOpt("目标刷新间隔（tick）", MineConfig.MIN_GOAL_UPDATE_INTERVAL,
+                        MineConfig.MAX_GOAL_UPDATE_INTERVAL, 1, true,
+                        () -> (double) MineConfig.mineGoalUpdateInterval,
+                        v -> {
+                            MineConfig.mineGoalUpdateInterval = (int) Math.round(v);
+                            MineConfig.save();
+                        }),
+                new NumOpt("最大矿点数", MineConfig.MIN_MAX_ORE_LOCATIONS,
+                        MineConfig.MAX_MAX_ORE_LOCATIONS, 8, true,
+                        () -> (double) MineConfig.mineMaxOreLocationsCount,
+                        v -> {
+                            MineConfig.mineMaxOreLocationsCount = (int) Math.round(v);
+                            MineConfig.save();
+                        }),
+                new NumOpt("掉落物停留（毫秒）", MineConfig.MIN_DROP_LOITER_MS,
+                        MineConfig.MAX_DROP_LOITER_MS, 250, true,
+                        () -> (double) MineConfig.mineDropLoiterDurationMs,
+                        v -> {
+                            MineConfig.mineDropLoiterDurationMs = Math.round(v);
+                            MineConfig.save();
+                        })
+        };
+        BoolOpt[] bools = {
+                new BoolOpt("自动拾取掉落物", () -> MineConfig.collectDrops, () -> {
+                    MineConfig.collectDrops = !MineConfig.collectDrops;
+                    MineConfig.save();
+                }),
+                new BoolOpt("寻路失败时拉黑最近矿点继续", () -> MineConfig.blacklistClosestOnFailure, () -> {
+                    MineConfig.blacklistClosestOnFailure = !MineConfig.blacklistClosestOnFailure;
+                    MineConfig.save();
+                }),
+                new BoolOpt("扫描并拾取掉落物实体", () -> MineConfig.mineScanDroppedItems, () -> {
+                    MineConfig.mineScanDroppedItems = !MineConfig.mineScanDroppedItems;
+                    MineConfig.save();
+                }),
+                new BoolOpt("只挖暴露的矿石", () -> MineConfig.allowOnlyExposedOres, () -> {
+                    MineConfig.allowOnlyExposedOres = !MineConfig.allowOnlyExposedOres;
+                    MineConfig.save();
+                }),
+                new BoolOpt("合并竖向矿脉目标", () -> MineConfig.forceInternalMining, () -> {
+                    MineConfig.forceInternalMining = !MineConfig.forceInternalMining;
+                    MineConfig.save();
+                })
+        };
+        SliderOpt mineWeightOpt = new SliderOpt("挖矿 A* 权重（1.0–10.0，独立）",
+                MineConfig.MIN_SEARCH_WEIGHT, MineConfig.MAX_SEARCH_WEIGHT, 0.5D, false,
+                () -> MineConfig.miningSearchWeight,
+                v -> MineConfig.miningSearchWeight = v, MineConfig::save);
+        int mineWeightRowH = sliderRowHeight(tr, innerW, mineWeightOpt);
+        int rangeH = 28 + nums.length * 27 + mineWeightRowH + bools.length * 27 + 15 + 23 + 12;
+        UiDraw.card(ctx, x, rangeY, w, rangeH);
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, rangeY + 9, "挖掘范围与启动");
+        int ry2 = rangeY + 28;
+        for (int i = 0; i < nums.length; i++) {
+            NumOpt opt = nums[i];
+            int rowY = ry2 + i * 27;
+            ctx.drawText(tr, UiDraw.trim(tr, opt.label(), innerW - 138), x + pad, rowY + 5, UiTheme.TEXT, false);
+            double rawValue = opt.get().get();
+            String vs = opt.integer() ? String.format(Locale.ROOT, "%d", Math.round(rawValue))
+                    : String.format(Locale.ROOT, "%.1f", rawValue);
+            int pw = 22;
+            int vx = x + w - pad - pw * 2 - 4;
+            int valueW = 56;
+            int valueX = vx - valueW - 4;
+            UiDraw.roundedRect(ctx, valueX, rowY, valueW, 21, 6, UiTheme.CARD_ALT);
+            UiDraw.roundedRect(ctx, valueX, rowY, valueW, 21, 6, UiTheme.BORDER);
+            int vw = tr.getWidth(vs);
+            ctx.drawText(tr, vs, valueX + (valueW - vw) / 2, rowY + 6, UiTheme.ACCENT, false);
+            drawMiniStep(ctx, tr, "mine-num-:" + i, vx, rowY, pw, 21, "−", mouseX, mouseY,
+                    () -> adjustMineNum(opt, -opt.step()));
+            drawMiniStep(ctx, tr, "mine-num+:" + i, vx + pw + 4, rowY, pw, 21, "+", mouseX, mouseY,
+                    () -> adjustMineNum(opt, opt.step()));
+        }
+        ry2 += nums.length * 27;
+        ry2 += drawSliderOption(ctx, tr, mouseX, mouseY, x, ry2, w, pad, innerW, mineWeightOpt, "mine:slider");
+        for (int i = 0; i < bools.length; i++) {
+            BoolOpt opt = bools[i];
+            drawToggleCell(ctx, tr, mouseX, mouseY, x + pad, ry2, innerW, 22,
+                    opt.label(), "mine:bool:" + i, opt.get().get(), opt.toggle());
+            ry2 += 27;
+        }
+        String statusLine;
+        if (running) {
+            statusLine = controller.getTaskLabel() + " · " + controller.getStatusText();
+        } else {
+            String targetText = allMode ? "全部方块" : "已选 " + MineConfig.selectedOres.size() + " 种矿";
+            statusLine = "以玩家为中心 · " + targetText + " · 水平半径 " + MineConfig.radius
+                    + " · 容差 " + MineConfig.targetToleranceXZ + " · 整列高度扫描";
+        }
+        ctx.drawText(tr, UiDraw.trim(tr, statusLine, innerW), x + pad, ry2, UiTheme.MUTED, false);
+        int btnY = ry2 + 15;
+        if (running) {
+            drawGhostButton(ctx, tr, "mine:toggle", x + pad, btnY, 96, 23, "停止挖掘", mouseX, mouseY, () -> {
+                controller.stop("已停止区域挖掘");
+                showNotice("已停止区域挖掘");
+            });
+        } else {
+            drawAccentButton(ctx, tr, "mine:toggle", x + pad, btnY, 96, 23, "开始挖掘", mouseX, mouseY,
+                    this::startMiningFromConfig);
+            ctx.drawText(tr, "点击开始后会自动关闭面板并立即挖矿", x + pad + 104, btnY + 8, UiTheme.MUTED, false);
+        }
+        int bottom = rangeY + rangeH;
+        pageScrollMax[PAGE_MINING] = Math.max(0, bottom + pageScroll[PAGE_MINING] - viewBottom);
+        pageScroll[PAGE_MINING] = clamp(pageScroll[PAGE_MINING], 0, pageScrollMax[PAGE_MINING]);
+    }
+
+    private void renderSupplyPage(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY) {
+        int bottom = supplyPage.render(this, ctx, tr, mouseX, mouseY, contentX, contentW, 12, viewTop, viewBottom, pageScroll[PAGE_SUPPLY]);
+        pageScrollMax[PAGE_SUPPLY] = Math.max(0, bottom + pageScroll[PAGE_SUPPLY] - viewBottom);
+        pageScroll[PAGE_SUPPLY] = clamp(pageScroll[PAGE_SUPPLY], 0, pageScrollMax[PAGE_SUPPLY]);
+    }
+
+    private static void adjustMineNum(NumOpt opt, double delta) {
+        double v = Math.max(opt.min(), Math.min(opt.max(), opt.get().get() + delta));
+        opt.set().accept(v);
+    }
+
+    private void startMiningFromConfig() {
+        if (client == null || client.player == null) {
+            showNotice("当前没有玩家");
+            return;
+        }
+        if (MineConfig.mode == MineFilter.Mode.ORES && !MineConfig.hasSelectedOres()) {
+            showNotice("请至少选择一种矿，或开启全部方块模式");
+            return;
+        }
+        PathController controller = PathController.INSTANCE;
+        if (controller.startMining(client.player.getBlockPos(), MineConfig.radius,
+                MineConfig.buildFilter(), MineConfig.collectDrops)) {
+            client.player.sendMessage(Text.literal("已开始区域挖掘"), true);
+            close();
+        } else {
+            showNotice(controller.getStatusText().isEmpty() ? "无法开始区域挖掘" : controller.getStatusText());
+        }
     }
 
     private void triggerModuleFeature(String id) {
         if ("entity".equals(id)) {
             page = PAGE_ENTITIES;
             entityDirty = true;
+            return;
+        }
+        if ("mining".equals(id)) {
+            page = PAGE_MINING;
+            blurFields();
+            entityDirty = true;
+            return;
+        }
+        if ("supply".equals(id)) {
+            page = PAGE_SUPPLY;
+            blurFields();
+            entityDirty = true;
+            return;
+        }
+        if ("visual".equals(id)) {
+            page = PAGE_SETTINGS;
+            blurFields();
+            showNotice("已打开设置页：夜视与伽马（向下滚动）");
             return;
         }
         if ("explore".equals(id)) {
@@ -1170,6 +1512,7 @@ public class PathingPanelScreen extends AbScreen {
 
         List<BoolOpt> booleans = List.of(
                 new BoolOpt("显示寻路 HUD", () -> PathingConfig.showHud, () -> PathingConfig.showHud = !PathingConfig.showHud),
+                new BoolOpt("A* 走廊裁剪", () -> PathingConfig.corridorPruning, () -> PathingConfig.corridorPruning = !PathingConfig.corridorPruning),
                 new BoolOpt("允许斜线移动", () -> PathingConfig.allowDiagonal, () -> PathingConfig.allowDiagonal = !PathingConfig.allowDiagonal),
                 new BoolOpt("斜向上下移动", () -> PathingConfig.allowDiagonalVertical, () -> PathingConfig.allowDiagonalVertical = !PathingConfig.allowDiagonalVertical),
                 new BoolOpt("允许放置方块", () -> PathingConfig.allowPlace, () -> PathingConfig.allowPlace = !PathingConfig.allowPlace),
@@ -1205,6 +1548,42 @@ public class PathingPanelScreen extends AbScreen {
         }
         y += cardH + 8;
 
+        int innerW = w - pad * 2;
+        List<SliderOpt> sliders = List.of(
+                new SliderOpt("寻路 A* 权重（1.0–4.0）", PathingConfig.MIN_HEURISTIC_WEIGHT,
+                        PathingConfig.MAX_HEURISTIC_WEIGHT, 0.1D, false,
+                        () -> PathingConfig.heuristicWeight,
+                        v -> PathingConfig.heuristicWeight = v, PathingConfig::save),
+                new SliderOpt("挖掘额外惩罚（0–40 tick/格）", PathingConfig.MIN_BREAK_PENALTY,
+                        PathingConfig.MAX_BREAK_PENALTY, 1.0D, true,
+                        () -> PathingConfig.breakBlockAdditionalPenalty,
+                        v -> PathingConfig.breakBlockAdditionalPenalty = Math.round(v), PathingConfig::save),
+                new SliderOpt("跳跃惩罚（0–20 tick/次）", PathingConfig.MIN_JUMP_PENALTY,
+                        PathingConfig.MAX_JUMP_PENALTY, 0.5D, false,
+                        () -> PathingConfig.jumpPenalty,
+                        v -> PathingConfig.jumpPenalty = v, PathingConfig::save),
+                new SliderOpt("水陆切换惩罚（0–40 tick/次）", PathingConfig.MIN_WATER_TRANSITION_PENALTY,
+                        PathingConfig.MAX_WATER_TRANSITION_PENALTY, 1.0D, true,
+                        () -> PathingConfig.waterTransitionPenalty,
+                        v -> PathingConfig.waterTransitionPenalty = Math.round(v), PathingConfig::save)
+        );
+        int sliderCardH = 28;
+        for (SliderOpt opt : sliders) {
+            sliderCardH += sliderRowHeight(tr, innerW, opt);
+        }
+        sliderCardH += 28;
+        UiDraw.card(ctx, x, y, w, sliderCardH);
+        UiDraw.cardTitle(ctx, tr, UiIcons.MEASURE, x + pad, y + 9, "A* 与动作偏好");
+        int sliderY = y + 28;
+        for (int i = 0; i < sliders.size(); i++) {
+            sliderY += drawSliderOption(ctx, tr, mouseX, mouseY, x, sliderY, w, pad, innerW,
+                    sliders.get(i), "set:slider:" + i);
+        }
+        ctx.drawText(tr, UiDraw.trim(tr,
+                        "权重越高越贪心；挖掘/跳跃/水陆惩罚越高越少挖/跳/上岸；挖矿权重在挖掘页单独设置",
+                        innerW), x + pad, sliderY + 5, UiTheme.MUTED, false);
+        y += sliderCardH + 8;
+
         List<NumOpt> nums = List.of(
                 new NumOpt("跑酷权重（0禁/10最高）", 0, 10, 1, true,
                         () -> (double) PathingConfig.parkourWeight,
@@ -1231,7 +1610,15 @@ public class PathingPanelScreen extends AbScreen {
                 new NumOpt("跟随重算间隔（tick）", 2, 60, 2, true,
                         () -> (double) PathingConfig.followReplanCooldownTicks, v -> PathingConfig.followReplanCooldownTicks = (int) Math.round(v)),
                 new NumOpt("卡住判定（tick）", 10, 200, 5, true,
-                        () -> (double) PathingConfig.stuckTicks, v -> PathingConfig.stuckTicks = (int) Math.round(v))
+                        () -> (double) PathingConfig.stuckTicks, v -> PathingConfig.stuckTicks = (int) Math.round(v)),
+                new NumOpt("转向加速度上限（°/s²）", PathingConfig.MIN_SMOOTH_ACCEL,
+                        PathingConfig.MAX_SMOOTH_ACCEL, 500, true,
+                        () -> PathingConfig.smoothYawAccelMax,
+                        v -> PathingConfig.smoothYawAccelMax = v),
+                new NumOpt("俯仰加速度上限（°/s²）", PathingConfig.MIN_SMOOTH_ACCEL,
+                        PathingConfig.MAX_SMOOTH_ACCEL, 500, true,
+                        () -> PathingConfig.smoothPitchAccelMax,
+                        v -> PathingConfig.smoothPitchAccelMax = v)
         );
         int numCardH = 26 + nums.size() * 27 + 34;
         UiDraw.card(ctx, x, y, w, numCardH);
@@ -1268,6 +1655,10 @@ public class PathingPanelScreen extends AbScreen {
 
         y = renderBridgeSettings(ctx, tr, mouseX, mouseY, x, y, w, pad);
 
+        y = renderEatSettings(ctx, tr, mouseX, mouseY, x, y, w, pad);
+
+        y = renderVisualSettings(ctx, tr, mouseX, mouseY, x, y, w, pad);
+
         y = renderMapSettings(ctx, tr, mouseX, mouseY, x, y, w, pad);
 
         int helpH = 68;
@@ -1279,6 +1670,116 @@ public class PathingPanelScreen extends AbScreen {
         y += helpH + 2;
         pageScrollMax[PAGE_SETTINGS] = Math.max(0, y + pageScroll[PAGE_SETTINGS] - viewBottom);
         pageScroll[PAGE_SETTINGS] = clamp(pageScroll[PAGE_SETTINGS], 0, pageScrollMax[PAGE_SETTINGS]);
+    }
+
+    /** 设置页「自动进食」分组：独立 EatConfig 读写。 */
+    private int renderEatSettings(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY,
+                                  int x, int y, int w, int pad) {
+        List<BoolOpt> switches = List.of(
+                new BoolOpt("自动吃食物", () -> EatConfig.enabled, () -> {
+                    EatConfig.enabled = !EatConfig.enabled;
+                    EatConfig.save();
+                }),
+                new BoolOpt("允许负面效果食物", () -> EatConfig.allowHarmful, () -> {
+                    EatConfig.allowHarmful = !EatConfig.allowHarmful;
+                    EatConfig.save();
+                }),
+                new BoolOpt("背包食物换到快捷栏", () -> EatConfig.allowInventorySwap, () -> {
+                    EatConfig.allowInventorySwap = !EatConfig.allowInventorySwap;
+                    EatConfig.save();
+                })
+        );
+        int cols = w >= 360 ? 2 : 1;
+        int rows = (switches.size() + cols - 1) / cols;
+        int cardH = 27 + rows * 25 + 27 + 20 + 6;
+        UiDraw.card(ctx, x, y, w, cardH);
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "自动进食");
+        int colW = (w - pad * 2) / cols;
+        for (int i = 0; i < switches.size(); i++) {
+            BoolOpt opt = switches.get(i);
+            int cx = x + pad + (i % cols) * colW;
+            int cy = y + 27 + (i / cols) * 25;
+            drawToggleCell(ctx, tr, mouseX, mouseY, cx, cy, colW - 10, 22, opt.label(),
+                    "eat:" + i, opt.get().get(), opt.toggle());
+        }
+        int ry = y + 27 + rows * 25;
+        int innerW = w - pad * 2;
+        ctx.drawText(tr, UiDraw.trim(tr, "进食阈值（饥饿值 ≤ 此值触发）", innerW - 138),
+                x + pad, ry + 5, UiTheme.TEXT, false);
+        String vs = Integer.toString(EatConfig.threshold);
+        int pw = 22;
+        int vx = x + w - pad - pw * 2 - 4;
+        int valueW = 56;
+        int valueX = vx - valueW - 4;
+        UiDraw.roundedRect(ctx, valueX, ry, valueW, 21, 6, UiTheme.CARD_ALT);
+        UiDraw.roundedRect(ctx, valueX, ry, valueW, 21, 6, UiTheme.BORDER);
+        ctx.drawText(tr, vs, valueX + (valueW - tr.getWidth(vs)) / 2, ry + 6, UiTheme.ACCENT, false);
+        drawMiniStep(ctx, tr, "eat-num-", vx, ry, pw, 21, "−", mouseX, mouseY,
+                () -> adjustEatThreshold(-1));
+        drawMiniStep(ctx, tr, "eat-num+", vx + pw + 4, ry, pw, 21, "+", mouseX, mouseY,
+                () -> adjustEatThreshold(1));
+        ctx.drawText(tr, UiDraw.trim(tr, "地面自动吃，优先高饱和度并默认屏蔽负面食物；吃完恢复原选中槽与任务。", innerW),
+                x + pad, ry + 27, UiTheme.MUTED, false);
+        return y + cardH + 8;
+    }
+
+    private static void adjustEatThreshold(int delta) {
+        EatConfig.threshold = EatConfig.clamp(EatConfig.threshold + delta,
+                EatConfig.MIN_THRESHOLD, EatConfig.MAX_THRESHOLD);
+        EatConfig.save();
+    }
+
+    /** 设置页「夜视与伽马」分组：独立 VisualConfig 读写。 */
+    private int renderVisualSettings(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY,
+                                     int x, int y, int w, int pad) {
+        List<BoolOpt> switches = List.of(
+                new BoolOpt("夜视（全亮渲染）", () -> VisualConfig.nightVision, () -> {
+                    VisualConfig.nightVision = !VisualConfig.nightVision;
+                    VisualConfig.save();
+                }),
+                new BoolOpt("应用伽马值", () -> VisualConfig.gammaEnabled, () -> {
+                    VisualConfig.gammaEnabled = !VisualConfig.gammaEnabled;
+                    VisualConfig.save();
+                })
+        );
+        int cols = w >= 360 ? 2 : 1;
+        int rows = (switches.size() + cols - 1) / cols;
+        int cardH = 27 + rows * 25 + 27 + 20 + 6;
+        UiDraw.card(ctx, x, y, w, cardH);
+        UiDraw.cardTitle(ctx, tr, UiIcons.VIEW, x + pad, y + 9, "夜视与伽马");
+        int colW = (w - pad * 2) / cols;
+        for (int i = 0; i < switches.size(); i++) {
+            BoolOpt opt = switches.get(i);
+            int cx = x + pad + (i % cols) * colW;
+            int cy = y + 27 + (i / cols) * 25;
+            drawToggleCell(ctx, tr, mouseX, mouseY, cx, cy, colW - 10, 22, opt.label(),
+                    "visual:" + i, opt.get().get(), opt.toggle());
+        }
+        int ry = y + 27 + rows * 25;
+        int innerW = w - pad * 2;
+        ctx.drawText(tr, UiDraw.trim(tr, "伽马值（0.0–" + String.format(Locale.ROOT, "%.1f", VisualConfig.MAX_GAMMA) + "，默认拉满）", innerW - 138),
+                x + pad, ry + 5, UiTheme.TEXT, false);
+        String vs = String.format(Locale.ROOT, "%.1f", VisualConfig.gamma);
+        int pw = 22;
+        int vx = x + w - pad - pw * 2 - 4;
+        int valueW = 56;
+        int valueX = vx - valueW - 4;
+        UiDraw.roundedRect(ctx, valueX, ry, valueW, 21, 6, UiTheme.CARD_ALT);
+        UiDraw.roundedRect(ctx, valueX, ry, valueW, 21, 6, UiTheme.BORDER);
+        ctx.drawText(tr, vs, valueX + (valueW - tr.getWidth(vs)) / 2, ry + 6, UiTheme.ACCENT, false);
+        drawMiniStep(ctx, tr, "visual-num-", vx, ry, pw, 21, "−", mouseX, mouseY,
+                () -> adjustVisualGamma(-0.5D));
+        drawMiniStep(ctx, tr, "visual-num+", vx + pw + 4, ry, pw, 21, "+", mouseX, mouseY,
+                () -> adjustVisualGamma(0.5D));
+        ctx.drawText(tr, UiDraw.trim(tr, "夜视直接提供全亮渲染；伽马接管原版亮度选项并突破 1.0 上限（15.0=1500%）。", innerW),
+                x + pad, ry + 27, UiTheme.MUTED, false);
+        return y + cardH + 8;
+    }
+
+    private static void adjustVisualGamma(double delta) {
+        VisualConfig.gamma = Math.max(VisualConfig.MIN_GAMMA,
+                Math.min(VisualConfig.MAX_GAMMA, VisualConfig.gamma + delta));
+        VisualConfig.save();
     }
 
     /** 设置页「自动搭路」分组：原 AutoBridgeConfigScreen 的 BridgeConfig 项全部迁到这里。 */
@@ -1472,6 +1973,108 @@ public class PathingPanelScreen extends AbScreen {
         PathingConfig.save();
     }
 
+    private boolean sliderSingleLine(TextRenderer tr, int innerW, String label) {
+        int labelSpan = Math.min(300, tr.getWidth(label) + 14);
+        return innerW - 108 - labelSpan - 10 >= 110;
+    }
+
+    private int sliderRowHeight(TextRenderer tr, int innerW, SliderOpt opt) {
+        return sliderSingleLine(tr, innerW, opt.label()) ? 28 : 44;
+    }
+
+    private static double quantizeSliderValue(SliderOpt opt, double value) {
+        double min = opt.min();
+        double max = opt.max();
+        double clamped = Math.max(min, Math.min(max, value));
+        if (opt.integer()) {
+            return Math.max(min, Math.min(max, Math.round(clamped)));
+        }
+        double step = Math.max(1.0E-6D, opt.step());
+        double snapped = min + Math.round((clamped - min) / step) * step;
+        if (Math.abs(snapped - Math.round(snapped)) < 1.0E-9D) {
+            snapped = Math.round(snapped);
+        }
+        return Math.max(min, Math.min(max, snapped));
+    }
+
+    private static void setSliderValue(SliderOpt opt, double value) {
+        opt.set().accept(quantizeSliderValue(opt, value));
+    }
+
+    private static void applySliderAt(SliderHit hit, double mouseX) {
+        double ratio = hit.trackW() <= 0 ? 0.0D : (mouseX - hit.trackX()) / (double) hit.trackW();
+        ratio = Math.max(0.0D, Math.min(1.0D, ratio));
+        SliderOpt opt = hit.opt();
+        setSliderValue(opt, opt.min() + ratio * (opt.max() - opt.min()));
+    }
+
+    private int drawSliderOption(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY,
+                                 int x, int rowY, int w, int pad, int innerW, SliderOpt opt, String key) {
+        boolean oneLine = sliderSingleLine(tr, innerW, opt.label());
+        int rowH = oneLine ? 28 : 44;
+        double min = opt.min();
+        double max = opt.max();
+        double value = quantizeSliderValue(opt, opt.get().get());
+        String valueStr = opt.integer()
+                ? String.format(Locale.ROOT, "%d", Math.round(value))
+                : String.format(Locale.ROOT, "%.1f", value);
+
+        int pw = 22;
+        int valueW = 56;
+        int vx = x + w - pad - pw * 2 - 4;
+        int valueX = vx - valueW - 4;
+        int boxY = rowY + (oneLine ? 2 : 0);
+        int labelW = oneLine ? Math.min(300, tr.getWidth(opt.label()) + 14) - 6 : innerW - 112;
+        ctx.drawText(tr, UiDraw.trim(tr, opt.label(), Math.max(30, labelW)),
+                x + pad, boxY + 6, UiTheme.TEXT, false);
+        UiDraw.roundedRect(ctx, valueX, boxY, valueW, 21, 6, UiTheme.CARD_ALT);
+        UiDraw.roundedRect(ctx, valueX, boxY, valueW, 21, 6, UiTheme.BORDER);
+        int vw = tr.getWidth(valueStr);
+        ctx.drawText(tr, valueStr, valueX + (valueW - vw) / 2, boxY + 6, UiTheme.ACCENT, false);
+        drawMiniStep(ctx, tr, key + "-", vx, boxY, pw, 21, "−", mouseX, mouseY, () -> {
+            setSliderValue(opt, opt.get().get() - opt.step());
+            opt.save().run();
+        });
+        drawMiniStep(ctx, tr, key + "+", vx + pw + 4, boxY, pw, 21, "+", mouseX, mouseY, () -> {
+            setSliderValue(opt, opt.get().get() + opt.step());
+            opt.save().run();
+        });
+
+        int trackX;
+        int trackW;
+        int trackY;
+        if (oneLine) {
+            int labelSpan = Math.min(300, tr.getWidth(opt.label()) + 14);
+            trackX = x + pad + labelSpan;
+            trackW = Math.max(40, valueX - trackX - 10);
+            trackY = rowY + 11;
+        } else {
+            trackX = x + pad;
+            trackW = innerW;
+            trackY = rowY + 26;
+        }
+        double ratio = max > min ? (value - min) / (max - min) : 0.0D;
+        ratio = Math.max(0.0D, Math.min(1.0D, ratio));
+        boolean hovered = UiDraw.inRect(mouseX, mouseY, trackX - 5, trackY - 7, trackW + 10, 20);
+        boolean active = activeSlider != null && activeSlider.opt() == opt;
+        UiDraw.roundedRect(ctx, trackX, trackY, trackW, 6, 3, UiTheme.BORDER_STRONG);
+        UiDraw.roundedRect(ctx, trackX, trackY, trackW, 6, 3, UiTheme.TRACK_OFF);
+        int fillW = (int) Math.round(trackW * ratio);
+        if (fillW > 0) {
+            UiDraw.roundedRect(ctx, trackX, trackY, Math.max(3, fillW), 6, 3, UiTheme.ACCENT);
+        }
+        int knobW = 12;
+        int knobH = 16;
+        int knobCx = trackX + (int) Math.round(trackW * ratio);
+        int knobX = Math.max(trackX, Math.min(trackX + trackW, knobCx)) - knobW / 2;
+        int knobY = trackY - (knobH - 6) / 2;
+        UiDraw.roundedRect(ctx, knobX, knobY, knobW, knobH, 5,
+                (hovered || active) ? UiTheme.ACCENT : UiTheme.BORDER_STRONG);
+        UiDraw.roundedRect(ctx, knobX + 3, knobY + 3, knobW - 6, knobH - 6, 2, UiTheme.BG);
+        sliderHits.add(new SliderHit(opt, trackX - 5, trackY - 7, trackW + 10, 20, trackX, trackW));
+        return rowH;
+    }
+
     private void drawMiniStep(DrawContext ctx, TextRenderer tr, String key, int x, int y, int w, int h,
                               String label, int mouseX, int mouseY, Runnable action) {
         boolean hovered = UiDraw.inRect(mouseX, mouseY, x, y, w, h);
@@ -1552,6 +2155,79 @@ public class PathingPanelScreen extends AbScreen {
         addPageHit(x, y, w, h, action);
     }
 
+    // ------------------------------------------------------------------ SupplyPage.Host
+
+    @Override
+    public Screen pageScreen() {
+        return this;
+    }
+
+    @Override
+    public void pageOpenScreen(Screen screen) {
+        if (this.client != null) {
+            this.client.setScreen(screen);
+        }
+    }
+
+    @Override
+    public void pageClose() {
+        close();
+    }
+
+    @Override
+    public void pageResetScroll() {
+        pageScroll[PAGE_SUPPLY] = 0;
+    }
+
+    @Override
+    public void pageAddHit(int x, int y, int w, int h, Runnable action) {
+        addPageHit(x, y, w, h, action);
+    }
+
+    @Override
+    public boolean pageDispatchHit(double mouseX, double mouseY) {
+        if (!inView(mouseX, mouseY)) {
+            return false;
+        }
+        for (int i = pageHits.size() - 1; i >= 0; i--) {
+            Hit hit = pageHits.get(i);
+            if (mouseY >= hit.clipTop && mouseY <= hit.clipBottom
+                    && UiDraw.inRect(mouseX, mouseY, hit.x, hit.y, hit.w, hit.h)) {
+                hit.action.run();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public void pageBlurFields() {
+        blurFields();
+    }
+
+    @Override
+    public void pageNotice(String message) {
+        showNotice(message);
+    }
+
+    @Override
+    public void pageGhostButton(DrawContext ctx, TextRenderer tr, String key, int x, int y, int w, int h,
+                                String label, int mouseX, int mouseY, Runnable action) {
+        drawGhostButton(ctx, tr, key, x, y, w, h, label, mouseX, mouseY, action);
+    }
+
+    @Override
+    public void pageAccentButton(DrawContext ctx, TextRenderer tr, String key, int x, int y, int w, int h,
+                                 String label, int mouseX, int mouseY, Runnable action) {
+        drawAccentButton(ctx, tr, key, x, y, w, h, label, mouseX, mouseY, action);
+    }
+
+    @Override
+    public void pageMiniStep(DrawContext ctx, TextRenderer tr, String key, int x, int y, int w, int h,
+                             String label, int mouseX, int mouseY, Runnable action) {
+        drawMiniStep(ctx, tr, key, x, y, w, h, label, mouseX, mouseY, action);
+    }
+
     private void addGlobalHit(int x, int y, int w, int h, Runnable action) {
         globalHits.add(new Hit(x, y, w, h, Integer.MIN_VALUE, Integer.MAX_VALUE, action));
     }
@@ -1580,6 +2256,8 @@ public class PathingPanelScreen extends AbScreen {
             case PAGE_ENTITIES -> UiIcons.NAV_ENTITIES;
             case PAGE_CAMERA -> UiIcons.NAV_CAMERA;
             case PAGE_MODULES -> UiIcons.NAV_MODULES;
+            case PAGE_MINING -> UiIcons.MEASURE;
+            case PAGE_SUPPLY -> UiIcons.ACTIONS;
             default -> UiIcons.NAV_SETTINGS;
         };
     }

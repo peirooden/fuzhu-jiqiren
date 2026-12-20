@@ -138,7 +138,7 @@ public final class SprintPlanner {
             return Decision.no("当前段由攀爬/跑酷分支控制");
         }
         BlockPos target = path.get(pathIndex);
-        BlockPos playerPos = player.getBlockPos();
+        BlockPos playerPos = MoveGeometry.pathPos(world, player);
         boolean nextHigher = target.getY() > playerPos.getY();
 
         // 1) 原逻辑：平层直行疾跑

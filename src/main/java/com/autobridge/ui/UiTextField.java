@@ -22,6 +22,7 @@ public final class UiTextField {
     private Consumer<String> changed;
     private Consumer<UiTextField> enter;
     private boolean focused;
+    private boolean selectAll;
     private long blinkStart = System.currentTimeMillis();
 
     public UiTextField(String initial, String placeholder) {
@@ -72,9 +73,16 @@ public final class UiTextField {
             next = sb.toString();
         }
         this.text = next;
+        this.selectAll = false;
         if (changed != null) {
             changed.accept(text);
         }
+    }
+
+    /** 下次输入直接替换全部内容（打开数量弹窗时全选）。 */
+    public void selectAll() {
+        this.selectAll = !this.text.isEmpty();
+        this.blinkStart = System.currentTimeMillis();
     }
 
     public UiTextField maxLength(int maxLength) {
@@ -105,6 +113,9 @@ public final class UiTextField {
         if (focused && !this.focused) {
             blinkStart = System.currentTimeMillis();
         }
+        if (!focused) {
+            this.selectAll = false;
+        }
         this.focused = focused;
     }
 
@@ -128,6 +139,10 @@ public final class UiTextField {
         int ty = y + (h - 8) / 2;
         String display = text;
         int textW = tr.getWidth(display);
+        if (!text.isEmpty() && selectAll) {
+            int selW = Math.min(innerW, tr.getWidth(text)) + 6;
+            UiDraw.roundedRect(ctx, x + 3, y + 3, selW, h - 6, 4, UiTheme.ACCENT_DIM);
+        }
         if (text.isEmpty()) {
             ctx.drawText(tr, UiDraw.trim(tr, placeholder, innerW), x + pad, ty, UiTheme.MUTED, false);
         } else {
@@ -148,14 +163,18 @@ public final class UiTextField {
         }
         if (keyCode == 259) { // backspace
             if (!text.isEmpty()) {
-                int cp = text.codePointBefore(text.length());
-                setText(text.substring(0, text.length() - Character.charCount(cp)));
+                if (selectAll) {
+                    setText("");
+                } else {
+                    int cp = text.codePointBefore(text.length());
+                    setText(text.substring(0, text.length() - Character.charCount(cp)));
+                }
             }
             return true;
         }
         if (keyCode == 261) { // delete
             if (!text.isEmpty()) {
-                setText(text.substring(0, text.length() - 1));
+                setText(selectAll ? "" : text.substring(0, text.length() - 1));
             }
             return true;
         }
@@ -185,7 +204,7 @@ public final class UiTextField {
         if (filter != null && !filter.test(chr)) {
             return true;
         }
-        setText(text + chr);
+        setText(selectAll ? String.valueOf(chr) : text + chr);
         blinkStart = System.currentTimeMillis();
         return true;
     }

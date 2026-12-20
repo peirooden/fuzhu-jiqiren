@@ -53,6 +53,8 @@ import cn.net.rms.confluxmap.mc.world.FullscreenMapLayerPolicy;
 import cn.net.rms.confluxmap.mc.world.LayerSelector;
 import com.autobridge.config.PathingConfig;
 import com.autobridge.map.MapActionExecutor;
+import com.autobridge.map.MapMarkerRegistry;
+import com.autobridge.mining.MineMapExecutor;
 import com.autobridge.path.model.PathBlockRules;
 import com.autobridge.path.PathController;
 import java.util.ArrayList;
@@ -454,6 +456,10 @@ public final class FullscreenMapScreen extends ConfluxScreen {
         drawChunkGrid(matrices, mouseX, mouseY);
         drawStructures(draw, mouseX, mouseY);
         drawPortals(draw, mouseX, mouseY);
+        AutoBridgeMapOverlay.drawMapMarkers(
+            draw, this.textRenderer, width, height, centerX, centerZ, scale,
+            mouseX, mouseY, viewSession().dimension().toString()
+        );
         if (viewingLiveSession() && PathingConfig.minimapPath) {
             AutoBridgeMapOverlay.drawPath(draw, width, height, centerX, centerZ, scale);
         }
@@ -990,6 +996,7 @@ public final class FullscreenMapScreen extends ConfluxScreen {
 
     private enum MenuAction {
         GOTO("寻路到这里"),
+        MINE_AREA("寻路并自动挖矿"),
         COPY_COORDS("复制坐标"),
         FOLLOW_ENTITY("跟随这个实体"),
         GOTO_ENTITY("前往实体位置"),
@@ -1023,6 +1030,14 @@ public final class FullscreenMapScreen extends ConfluxScreen {
     private void openMenu(final double mouseX, final double mouseY) {
         menuButtons.clear();
         menuOpen = false;
+        final MapMarkerRegistry.Marker markedMarker = AutoBridgeMapOverlay.mapMarkerAt(
+            this.textRenderer, mouseX, mouseY, width, height, centerX, centerZ, scale,
+            viewSession().dimension().toString()
+        );
+        if (markedMarker != null && MapMarkerRegistry.handleRightClick(
+            markedMarker, MinecraftAccess.screen(MinecraftClient.getInstance()))) {
+            return;
+        }
         final double worldX = centerX + (mouseX - width / 2.0) * scale;
         final double worldZ = centerZ + (mouseY - height / 2.0) * scale;
         menuBlockX = (int) Math.floor(worldX);
@@ -1062,6 +1077,7 @@ public final class FullscreenMapScreen extends ConfluxScreen {
                 && viewingLiveSession()
                 && resolveStandableFeet(menuBlockX, menuBlockZ, menuGround) != null;
             menuButtons.add(new MenuButton(MenuAction.GOTO, -1, canGoto));
+            menuButtons.add(new MenuButton(MenuAction.MINE_AREA, -1, canGoto));
             menuButtons.add(new MenuButton(MenuAction.COPY_COORDS, -1, playerPresent));
         }
         if (menuStructure != null && structureMarkers.lootSupported(menuStructure.type())) {
@@ -1159,6 +1175,7 @@ public final class FullscreenMapScreen extends ConfluxScreen {
         final MinecraftClient client = MinecraftClient.getInstance();
         switch (action) {
             case GOTO -> runGroundGoto();
+            case MINE_AREA -> runGroundMine();
             case COPY_COORDS -> copyGroundCoords();
             case FOLLOW_ENTITY, GOTO_ENTITY, KILL_ENTITY, SHEAR_ENTITY, MILK_ENTITY ->
                 runEntityAction(action, entityId);
@@ -1190,6 +1207,28 @@ public final class FullscreenMapScreen extends ConfluxScreen {
             notifyPlayer(client.player, "寻路到 (" + feet.getX() + ", " + feet.getY() + ", " + feet.getZ() + ")");
         } else {
             notifyPlayer(client.player, statusOr(controller, "无法寻路到该位置"));
+        }
+    }
+
+    private void runGroundMine() {
+        final MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player == null || client.world == null) {
+            return;
+        }
+        final BlockPos center = resolveStandableFeet(menuBlockX, menuBlockZ, menuGround);
+        if (center == null) {
+            notifyPlayer(client.player, "目标列没有可站立位置，无法前往挖矿");
+            return;
+        }
+        final String error = MineMapExecutor.INSTANCE.startAt(center);
+        if (error == null) {
+            notifyPlayer(
+                client.player,
+                "前往 (" + center.getX() + ", " + center.getY() + ", " + center.getZ() + ") 并自动挖矿"
+            );
+            close();
+        } else {
+            notifyPlayer(client.player, "无法开始地图挖矿：" + error);
         }
     }
 

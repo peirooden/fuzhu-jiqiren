@@ -24,7 +24,7 @@ import com.autobridge.path.model.PathWorldView;
  *   <li>{@link #isFullyPassable} → {@link PathBlockRules#canFullyPassThrough}；</li>
  *   <li>{@link #isReplaceable} → 原版 {@link BlockState#isReplaceable()}；</li>
  *   <li>{@link #isBreakable} → {@link PathBlockRules#canBreak}；</li>
- *   <li>{@link #getBreakCost} → {@link PathBlockRules#breakCostTicks}（玩家为 {@code null} 时用硬度近似）；</li>
+ *   <li>{@link #getBreakCost} → {@link PathBlockRules#breakCostTicks}（挖掘耗时 + 切换工具 + 耐久 + 掉落物；玩家为 {@code null} 时用硬度近似）；</li>
  *   <li>{@link #isWater} → {@link PathBlockRules#isWater(BlockState)}。</li>
  * </ul>
  *

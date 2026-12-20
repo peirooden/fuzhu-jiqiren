@@ -6,3 +6,6 @@ accessible field net/minecraft/client/texture/SpriteContents mipmapLevelsImages 
 
 # ChunkLoadStateAccess reads the authoritative effective level without loading a missing chunk.
 accessible method net/minecraft/server/world/ServerChunkLoadingManager getChunkHolder (J)Lnet/minecraft/server/world/ChunkHolder;
+
+# GameOptionsMixin (gamma-utils style) skips vanilla gamma option IO via acceptProfiledOptions.
+accessible class net/minecraft/client/option/GameOptions$OptionVisitor

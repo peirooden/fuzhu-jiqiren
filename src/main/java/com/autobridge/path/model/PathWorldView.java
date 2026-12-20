@@ -48,13 +48,13 @@ public interface PathWorldView {
     }
 
     /**
-     * 挖掉这格方块的总 A* 代价（tick，含 {@link ActionCosts#BREAK_ADDITIONAL_PENALTY} 额外惩罚）；
-     * 返回 {@code -1} 表示不可破坏。
+     * 挖掉这格方块的基础动作代价（tick：挖掘耗时 + 切换工具 + 工具耐久 + 掉落物处理，不含寻路偏好额外惩罚）；
+     * 返回 {@code -1} 表示不可破坏。额外偏好惩罚由 {@code CalculationContext.breakCostAt} 统一叠加。
      *
-     * <p>默认值是旧的无工具信息兜底：{@link ActionCosts#BREAK_BLOCK_COST} + {@link ActionCosts#BREAK_ADDITIONAL_PENALTY}。
+     * <p>默认值是旧的无工具/无逐格代价兜底：{@link ActionCosts#BREAK_BLOCK_COST}。
      */
     default double getBreakCost(int x, int y, int z) {
-        return ActionCosts.BREAK_BLOCK_COST + ActionCosts.BREAK_ADDITIONAL_PENALTY;
+        return ActionCosts.BREAK_BLOCK_COST;
     }
 
     /**

@@ -112,8 +112,10 @@ public final class MovementLookahead {
         for (int i = pathIndex + 1; i <= last; i++) {
             BlockPos prev = path.get(i - 1);
             BlockPos target = path.get(i);
-            // 未来步的“玩家位置”用它的起点近似（下落列检查会用到）
-            if (!isStepFeasible(world, prev, target, prev)) {
+            // 未来步的“玩家位置”用它的起点近似（下落列检查会用到）；
+            // 连续搭桥链在实时世界里后续格的支撑尚未放下，改由 plannedBridgeFeasible 判定。
+            if (!isStepFeasible(world, prev, target, prev)
+                    && !isPlannedBridgeFeasible(world, path, i)) {
                 return new Verdict("前瞻路径节点失效", i, target);
             }
             double estimated = PathMoveClassifier.estimatedCost(costs, i);
@@ -280,6 +282,44 @@ public final class MovementLookahead {
             return belowState.isAir() || belowState.isReplaceable();
         }
         return hasPlacementAnchor(world, support);
+    }
+
+    /**
+     * 连续搭桥链的前瞻可行性：目标支撑格此刻还是空气，它的贴靠锚点是上一步“计划要放”的
+     * 支撑块（实时世界里还不存在）。沿路径向前回溯同层水平相邻的搭桥步，直到某个支撑格
+     * 在实时世界里已经可站立/已有可贴靠锚点为止。
+     *
+     * <p>与搜索层 {@code PurePathSearch.canBridgeTo} 的连续搭桥规则一致，避免把正常的
+     * 搭桥链误判成“路径节点失效”而触发无意义的重算。
+     */
+    private static boolean isPlannedBridgeFeasible(World world, List<BlockPos> path, int index) {
+        if (!PathingConfig.allowPlace || PathingConfig.placeWeight <= 0) {
+            return false;
+        }
+        boolean allowDoors = PathingConfig.allowOpenDoors;
+        BlockPos target = path.get(index);
+        if (!canStepPassOrBreak(world, target, allowDoors)
+                || !canStepPassOrBreak(world, target.up(), allowDoors)) {
+            return false;
+        }
+        for (int j = index; j >= 1; j--) {
+            BlockPos to = path.get(j);
+            BlockPos from = path.get(j - 1);
+            int adx = Math.abs(to.getX() - from.getX());
+            int adz = Math.abs(to.getZ() - from.getZ());
+            if (!((adx == 1 && adz == 0) || (adx == 0 && adz == 1)) || to.getY() != from.getY()) {
+                return false; // 只沿着同层水平相邻的搭桥链回溯
+            }
+            BlockPos support = to.down();
+            if (!PathBlockRules.isReplaceable(world.getBlockState(support))) {
+                return false;
+            }
+            if (PathBlockRules.canWalkOn(world, support)
+                    || hasPlacementAnchor(world, support)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

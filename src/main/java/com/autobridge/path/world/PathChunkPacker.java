@@ -22,8 +22,8 @@ import com.autobridge.path.model.PathBlockRules;
  * “可破坏”的两条位置相关安全规则（正上方坠落方块 / 六邻格含流体）在第二阶段用段内辅助位数组完成，
  * 跨区块边界的邻格才回退查询世界（且仅当该区块已加载）。
  *
- * <p>不保存逐格挖掘代价：缓存视图的 {@code getBreakCost} 对可破坏格返回接口默认代价
- * （{@code BREAK_BLOCK_COST + BREAK_ADDITIONAL_PENALTY}），精确的工具/硬度代价由
+ * <p>不保存逐格挖掘代价：缓存视图的 {@code getBreakCost} 对可破坏格返回接口默认基础代价
+ * （{@code BREAK_BLOCK_COST}），精确的工具/硬度代价由
  * {@code CalculationContext.miningDurationTicks(BlockState)} 或实时快照视图提供。
  */
 public final class PathChunkPacker {

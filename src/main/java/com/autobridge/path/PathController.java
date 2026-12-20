@@ -8,6 +8,15 @@ import com.autobridge.core.FreeCamera;
 import com.autobridge.core.InputArbiter;
 import com.autobridge.core.SmoothAim;
 import com.autobridge.core.VanillaInteraction;
+import com.autobridge.food.AutoEat;
+import com.autobridge.mining.MineArea;
+import com.autobridge.mining.MineController;
+import com.autobridge.mining.MineFilter;
+import com.autobridge.mining.MineProcess;
+import com.autobridge.supply.CraftingRecipeIndex;
+import com.autobridge.supply.SupplyConfig;
+import com.autobridge.supply.SupplyController;
+import com.autobridge.supply.SupplyProcess;
 import com.autobridge.path.cost.CalculationContext;
 import com.autobridge.path.movement.ExecutionState;
 import com.autobridge.path.movement.MoveGeometry;
@@ -49,8 +58,9 @@ import com.autobridge.path.model.GoalXZ;
 import com.autobridge.path.model.PathBlockRules;
 import com.autobridge.path.model.PathWorldView;
 import com.autobridge.path.search.AsyncPathSearch;
+import com.autobridge.path.search.MiningSearchOptions;
+import com.autobridge.path.search.PurePathSearch;
 import com.autobridge.path.view.ClientPathWorldView;
-import com.autobridge.path.search.PathFavoring;
 import com.autobridge.path.search.PathSearch;
 import com.autobridge.path.view.PathSnapshotWorldView;
 import com.autobridge.util.Log;
@@ -85,8 +95,14 @@ public final class PathController implements com.autobridge.api.PathingService {
     /** 预规划拿不到缓存视图/覆盖不到目标时的退避（毫秒），避免每 tick 重复捕获。 */
     private static final long PREPLAN_CAPTURE_BACKOFF_MILLIS = 400L;
 
+    /** 单次寻路搜索总时长上限（非挖掘任务，沿用旧的 8 秒兜底）。 */
+    private static final long SEARCH_TIMEOUT_NANOS = 8_000_000_000L;
+
+    /** 挖掘任务单次搜索总时长上限（对齐 Baritone failureTimeoutMS 默认 2 秒，留 2.5 秒余量）。 */
+    private static final long MINING_SEARCH_TIMEOUT_NANOS = 2_500_000_000L;
+
     private enum TaskType {
-        NONE, GOTO, FOLLOW, EXPLORE
+        NONE, GOTO, FOLLOW, EXPLORE, MINE, SUPPLY
     }
 
     private TaskType task = TaskType.NONE;
@@ -107,12 +123,18 @@ public final class PathController implements com.autobridge.api.PathingService {
     /** 局部重算时保留的已完成路径前缀（用于界面/路径预览不闪断）。 */
     private List<BlockPos> pendingPrefix;
 
-    /** 局部重算时给“偏好上一路径（Baritone Favoring）”用的旧路径。 */
-    private List<BlockPos> pendingFavoringPath;
-
     /** 后台线程 + 世界快照异步寻路（Baritone 异步搜索思路）。 */
     private AsyncPathSearch asyncSearch;
     private boolean asyncSearchInFlight = false;
+    /** 当前同步搜索对象及其开始时刻（搜索对象变化时重新计时）。 */
+    private PathSearch timedSearch;
+    private long searchStartNanos = 0L;
+    /** 当前异步搜索开始时刻（0 表示没有在飞的异步搜索）。 */
+    private long asyncSearchStartNanos = 0L;
+    /** 挖矿搜索阶段：false = 挖矿专用快速搜索（Greedy+子集+小包围盒），true = 回退完整 A*。 */
+    private boolean miningFallbackSearch = false;
+    /** 挖矿搜索阶段对应的目标锚点；目标变化时自动回到快速搜索。 */
+    private BlockPos miningSearchGoalAnchor;
     private boolean asyncCanFallback = false;
     private boolean asyncFallbackMode = false;
     private PathSnapshotWorldView activeSnapshot;
@@ -152,6 +174,10 @@ public final class PathController implements com.autobridge.api.PathingService {
     private final CustomGoalProcess customGoalProcess;
     private final FollowProcess followProcess;
     private final ExploreProcess exploreProcess;
+    private final MineController mineController = new MineController();
+    private final MineProcess mineProcess = new MineProcess(this.mineController);
+    private final SupplyController supplyController = new SupplyController();
+    private final SupplyProcess supplyProcess = new SupplyProcess(this.supplyController);
 
     /** 上一次同步/异步寻路计算是否失败（下一 tick 交给 ProcessManager 的 calcFailed）。 */
     private boolean calcFailedLastTick = false;
@@ -182,6 +208,8 @@ public final class PathController implements com.autobridge.api.PathingService {
         this.processManager.register(this.customGoalProcess);
         this.processManager.register(this.followProcess);
         this.processManager.register(this.exploreProcess);
+        this.processManager.register(this.mineProcess);
+        this.processManager.register(this.supplyProcess);
     }
 
     // ---------------------------------------------------------------- public API (UI / integration)
@@ -231,6 +259,27 @@ public final class PathController implements com.autobridge.api.PathingService {
             }
             return "区域探索";
         }
+        if (task == TaskType.MINE) {
+            try {
+                MineController.Progress p = this.mineController.getProgress();
+                if (p != null && p.area() != null) {
+                    StringBuilder sb = new StringBuilder("区域挖掘（已挖 ").append(p.mined())
+                            .append(" · 发现 ").append(p.discovered());
+                    if (p.scanning()) {
+                        sb.append(" · 扫描 ").append(Math.round(p.scanProgress() * 100.0D)).append("%");
+                    }
+                    if (p.failures() > 0) {
+                        sb.append(" · 失败 ").append(p.failures());
+                    }
+                    return sb.append("）").toString();
+                }
+            } catch (RuntimeException ignored) {
+            }
+            return "区域挖掘";
+        }
+        if (task == TaskType.SUPPLY) {
+            return "自动补给 · " + supplyController.displayName();
+        }
         try {
             String display = processManager.getDisplayName();
             if (display != null && !display.isEmpty()) {
@@ -265,6 +314,50 @@ public final class PathController implements com.autobridge.api.PathingService {
         return task == TaskType.EXPLORE;
     }
 
+    public boolean isMining() {
+        return task == TaskType.MINE;
+    }
+
+    public MineController.Progress getMiningProgress() {
+        return this.mineController.getProgress();
+    }
+
+    public List<BlockPos> getMiningCandidateBlocks() {
+        if (task != TaskType.MINE) {
+            return List.of();
+        }
+        return this.mineController.candidateBlocks();
+    }
+
+    public boolean isSupplying() {
+        return task == TaskType.SUPPLY;
+    }
+
+    public boolean startSupply() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player == null || client.world == null) {
+            statusText = "无玩家或世界";
+            return false;
+        }
+        if (Services.isBridging()) {
+            statusText = "搭路接管中，请先停止搭路";
+            return false;
+        }
+        SupplyConfig.load();
+        List<SupplyConfig.SupplyChest> chests = SupplyConfig.chestsInDimension(client.world.getRegistryKey().getValue());
+        List<SupplyConfig.SupplyItem> wishes = new ArrayList<>(SupplyConfig.ITEMS);
+        resetAll(client, "");
+        if (!this.supplyController.start(client, client.player, wishes, chests)) {
+            statusText = this.supplyController.statusText().isEmpty() ? "无法开始自动补给" : this.supplyController.statusText();
+            return false;
+        }
+        task = TaskType.SUPPLY;
+        taskLabel = "自动补给";
+        statusText = "准备自动补给...";
+        CraftingRecipeIndex.invalidate();
+        return true;
+    }
+
     public boolean isPartialPath() {
         return partialPath;
     }
@@ -293,6 +386,7 @@ public final class PathController implements com.autobridge.api.PathingService {
         MinecraftClient client = MinecraftClient.getInstance();
         if (paused) {
             stopExecutionActions(client);
+            this.mineController.cancelAction();
             InputArbiter.clearMovement();
         }
     }
@@ -403,6 +497,49 @@ public final class PathController implements com.autobridge.api.PathingService {
         return startExplore(center.getX(), center.getZ());
     }
 
+    /**
+     * 以 {@code center} 为中心开始区域挖掘：水平半径 {@code radiusXZ}、整列世界高度（对齐 Baritone
+     * 扫描已加载区块的完整竖向范围），按 {@code filter} 过滤目标，{@code collectDrops} 决定是否拾取掉落物。
+     */
+    public boolean startMining(BlockPos center, int radiusXZ, MineFilter filter, boolean collectDrops) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player == null || client.world == null) {
+            statusText = "无玩家或世界";
+            return false;
+        }
+        if (center == null) {
+            statusText = "无效的挖掘中心";
+            return false;
+        }
+        if (Services.isBridging()) {
+            statusText = "搭路接管中，请先停止搭路";
+            return false;
+        }
+        int bottom = client.world.getBottomY();
+        int topExclusive = bottom + client.world.getHeight();
+        MineArea area = MineArea.fullHeight(center, radiusXZ, bottom, topExclusive);
+        if (area.volume() <= 0L) {
+            statusText = "无效的挖掘范围";
+            return false;
+        }
+        try {
+            WorldCacheService.getInstance().invalidateAround(center.getX(), center.getZ(), radiusXZ / 16 + 2);
+        } catch (RuntimeException ignored) {
+        }
+        resetAll(client, "");
+        task = TaskType.MINE;
+        taskLabel = "区域挖掘";
+        statusText = "准备区域挖掘...";
+        try {
+            this.mineController.start(client.world, area,
+                    filter == null ? MineFilter.of(MineFilter.Mode.ORES) : filter, collectDrops);
+        } catch (RuntimeException e) {
+            stop("无法开始区域挖掘");
+            return false;
+        }
+        return true;
+    }
+
     private static BlockPos followTargetPos(int entityId) {
         try {
             MinecraftClient client = MinecraftClient.getInstance();
@@ -442,16 +579,49 @@ public final class PathController implements com.autobridge.api.PathingService {
         if (client.currentScreen == null) {
             handleKeys(client, player);
         }
+        if (task == TaskType.SUPPLY && supplyController.isFinished()) {
+            stop(supplyController.finishMessage());
+            return;
+        }
         if (client.currentScreen != null && !(client.currentScreen instanceof OwnScreen)) {
+            if (task == TaskType.SUPPLY && supplyController.tickScreen(client, player, client.currentScreen)) {
+                executor.releaseJump(client);
+                InputArbiter.setMovement(0.0F, 0.0F);
+                InputArbiter.setSprinting(false);
+                statusText = supplyController.statusText();
+                return;
+            }
             // 外部界面打开：暂停任务（保留状态），释放本 tick 的控制
             stopExecutionActions(client);
+            this.mineController.cancelAction();
             InputArbiter.clearMovement();
             return;
         }
         if (paused) {
             stopExecutionActions(client);
+            this.mineController.cancelAction();
             executor.releaseJump(client);
             InputArbiter.clearMovement();
+            return;
+        }
+        boolean supplyLocal = task == TaskType.SUPPLY && supplyController.isLocalBusy();
+        boolean eatAllowed = client.currentScreen == null && player.isOnGround() && !player.isTouchingWater()
+                && !supplyLocal && (task == TaskType.NONE || isSafeToCancel());
+        if (AutoEat.INSTANCE.tick(client, player, eatAllowed)) {
+            executor.releaseJump(client);
+            InputArbiter.setMovement(0.0F, 0.0F);
+            InputArbiter.setSprinting(false);
+            return;
+        }
+        if (supplyLocal) {
+            executor.releaseJump(client);
+            InputArbiter.setMovement(0.0F, 0.0F);
+            InputArbiter.setSprinting(false);
+            supplyController.tickLocal(client, player);
+            statusText = supplyController.statusText();
+            if (supplyController.isFinished()) {
+                stop(supplyController.finishMessage());
+            }
             return;
         }
         if (task == TaskType.NONE) {
@@ -477,6 +647,9 @@ public final class PathController implements com.autobridge.api.PathingService {
             player.getAbilities().flying = false;
         }
         tickTask(client, player);
+        if (task == TaskType.SUPPLY && supplyController.isFinished()) {
+            stop(supplyController.finishMessage());
+        }
     }
 
     // ---------------------------------------------------------------- keys
@@ -562,6 +735,14 @@ public final class PathController implements com.autobridge.api.PathingService {
         } else if (task == TaskType.GOTO && goal == null) {
             stop("无目标");
             return;
+        } else if (task == TaskType.MINE) {
+            syncMiningSearchPhase();
+            try {
+                this.mineController.tickSession(client, player, isSafeToCancel());
+                statusText = this.mineController.statusText();
+            } catch (RuntimeException e) {
+                Log.LOGGER.warn("[Mining] session tick failed: {}", e.toString());
+            }
         }
 
         // 2) 交给 ProcessManager 决定本 tick 的目标/命令
@@ -574,6 +755,10 @@ public final class PathController implements com.autobridge.api.PathingService {
         } catch (RuntimeException e) {
             Log.LOGGER.warn("[Pathing] process manager tick failed: {}", e.toString());
             command = null;
+        }
+        if (task == TaskType.SUPPLY && supplyController.isFinished()) {
+            stop(supplyController.finishMessage());
+            return;
         }
         if (command == null) {
             handleNoProcessCommand();
@@ -591,6 +776,9 @@ public final class PathController implements com.autobridge.api.PathingService {
             return;
         }
         updateTaskLabelFromProcess();
+        if (task == TaskType.MINE) {
+            syncMiningSearchPhase();
+        }
 
         if (goal == null) {
             stop("无目标");
@@ -603,6 +791,10 @@ public final class PathController implements com.autobridge.api.PathingService {
                 stop("已到达目的地");
             } else if (task == TaskType.EXPLORE) {
                 handleExploreArrival(client, player);
+            } else if (task == TaskType.MINE) {
+                handleMineArrival(client, player);
+            } else if (task == TaskType.SUPPLY) {
+                handleSupplyArrival(client, player);
             } else {
                 search = null;
                 path = null;
@@ -623,13 +815,10 @@ public final class PathController implements com.autobridge.api.PathingService {
                 stop("搭路接管中，已停止寻路");
                 return;
             }
-            if (!tryStartDirectPillar(client, player)) {
-                PathFavoring favoring = pendingFavoringPath == null || pendingFavoringPath.isEmpty()
-                        ? null
-                        : new PathFavoring(pendingFavoringPath, PathFavoring.DEFAULT_COEFFICIENT);
+            if (task == TaskType.MINE || !tryStartDirectPillar(client, player)) {
                 boolean asyncStarted;
                 try {
-                    asyncStarted = tryStartAsyncSearch(client, player, favoring);
+                    asyncStarted = tryStartAsyncSearch(client, player);
                 } catch (RuntimeException e) {
                     Log.LOGGER.warn("[PathAsync] start failed: {}", e.toString());
                     asyncStarted = false;
@@ -637,10 +826,9 @@ public final class PathController implements com.autobridge.api.PathingService {
                 if (asyncStarted) {
                     return;
                 }
-                pendingFavoringPath = null;
                 CalculationContext context = captureCalculationContext(client, player);
                 Goal searchGoal = effectiveSearchGoal(client.world, player, goal);
-                PathSearch newSearch = createSyncSearch(client, player, searchGoal, favoring, context);
+                PathSearch newSearch = createSyncSearch(client, player, searchGoal, context);
                 if (newSearch == null) {
                     calcFailedLastTick = true;
                     lastSearchFailure = "无法创建世界视图";
@@ -654,7 +842,7 @@ public final class PathController implements com.autobridge.api.PathingService {
                     followCooldown = Math.max(1, PathingConfig.followReplanCooldownTicks);
                 }
                 executor.state().stuckTicks = 0;
-                executor.state().lastPos = player.getBlockPos();
+                executor.state().lastPos = MoveGeometry.pathPos(client.world, player);
                 executor.state().ticksAway = 0;
                 executor.state().backtracks = 0;
                 executor.state().resetSegmentClock();
@@ -664,6 +852,37 @@ public final class PathController implements com.autobridge.api.PathingService {
         }
 
         if (search != null) {
+            if (this.timedSearch != search) {
+                this.timedSearch = search;
+                this.searchStartNanos = System.nanoTime();
+            }
+            if (System.nanoTime() - this.searchStartNanos > searchTimeoutNanos()) {
+                String reason = "搜索超时";
+                search = null;
+                this.timedSearch = null;
+                this.searchStartNanos = 0L;
+                if (syncSearchUsedCacheView && task != TaskType.MINE) {
+                    syncSearchUsedCacheView = false;
+                    skipCacheViewForNextSearch = true;
+                    Log.LOGGER.info("[PathView] cached sync search timeout -> retry with live view");
+                    statusText = "缓存视图" + reason + "，改用实时世界视图...";
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
+                if (fallbackMiningSearch(player, null, reason)) {
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
+                skipCacheViewForNextSearch = false;
+                calcFailedLastTick = true;
+                lastSearchFailure = reason;
+                statusText = failurePrefix() + reason;
+                executor.releaseJump(client);
+                InputArbiter.clearMovement();
+                return;
+            }
             long budgetNanos = (long) (Math.max(0.1D, PathingConfig.searchBudgetMs) * 1_000_000.0D);
             PathSearch.Status state = search.step(System.nanoTime() + budgetNanos);
             nodesExpanded = search.getNodesExpanded();
@@ -686,10 +905,26 @@ public final class PathController implements com.autobridge.api.PathingService {
                     InputArbiter.clearMovement();
                     return;
                 }
+                if (fallbackMiningSearch(player, result, reason)) {
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
                 skipCacheViewForNextSearch = false;
                 calcFailedLastTick = true;
                 lastSearchFailure = reason;
                 statusText = failurePrefix() + reason;
+                executor.releaseJump(client);
+                InputArbiter.clearMovement();
+                return;
+            }
+            if (task == TaskType.MINE && !this.miningFallbackSearch && result.partial
+                    && fallbackMiningSearch(player, result, result.reason)) {
+                executor.releaseJump(client);
+                InputArbiter.clearMovement();
+                return;
+            }
+            if (isMiningPartialDeadEnd(player, result)) {
                 executor.releaseJump(client);
                 InputArbiter.clearMovement();
                 return;
@@ -709,19 +944,42 @@ public final class PathController implements com.autobridge.api.PathingService {
             }
             boolean spliced = newPath != newPositions;
             pendingPrefix = null;
-            pendingFavoringPath = null;
             activeSnapshot = null;
             path = newPath;
             pathCosts = spliced ? null : cumulativeCostsOf(result, newPath.size());
             executionContext = captureCalculationContext(client, player);
             partialPath = result.partial;
-            executor.state().onNewPath(newIndex, player.getBlockPos());
+            executor.state().onNewPath(newIndex, MoveGeometry.pathPos(client.world, player));
             statusText = partialPath ? ("沿部分路径前进（" + result.reason + "）") : "沿路径前进";
         }
 
         if (asyncSearchInFlight) {
+            if (this.asyncSearchStartNanos == 0L) {
+                this.asyncSearchStartNanos = System.nanoTime();
+            }
             AsyncPathSearch.Completion completion = asyncSearch == null ? null : asyncSearch.getCompletion();
             if (completion == null) {
+                if (System.nanoTime() - this.asyncSearchStartNanos > searchTimeoutNanos()) {
+                    if (asyncSearch != null) {
+                        asyncSearch.cancel();
+                    }
+                    asyncSearchInFlight = false;
+                    this.asyncSearchStartNanos = 0L;
+                    activeSnapshot = null;
+                    asyncCanFallback = false;
+                    asyncUsedCacheView = false;
+                    if (fallbackMiningSearch(player, null, "搜索超时")) {
+                        executor.releaseJump(client);
+                        InputArbiter.clearMovement();
+                        return;
+                    }
+                    calcFailedLastTick = true;
+                    lastSearchFailure = "搜索超时";
+                    statusText = failurePrefix() + lastSearchFailure;
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
                 AsyncPathSearch.Progress progress = asyncSearch == null ? null : asyncSearch.getProgress();
                 if (progress != null) {
                     nodesExpanded = progress.nodesExpanded;
@@ -732,6 +990,7 @@ public final class PathController implements com.autobridge.api.PathingService {
                 return;
             }
             asyncSearchInFlight = false;
+            this.asyncSearchStartNanos = 0L;
             activeSnapshot = null;
             boolean usedCache = asyncUsedCacheView;
             asyncUsedCacheView = false;
@@ -742,6 +1001,17 @@ public final class PathController implements com.autobridge.api.PathingService {
             }
             PathSearch.Result result = completion.result;
             if (completion.isSuccess() && result != null && result.success && !result.positions.isEmpty()) {
+                if (task == TaskType.MINE && !this.miningFallbackSearch && result.partial
+                        && fallbackMiningSearch(player, result, result.reason)) {
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
+                if (isMiningPartialDeadEnd(player, result)) {
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
                 skipCacheViewForNextSearch = false;
                 List<BlockPos> newPositions = result.positions;
                 List<BlockPos> newPath = newPositions;
@@ -756,13 +1026,12 @@ public final class PathController implements com.autobridge.api.PathingService {
                 }
                 boolean spliced = newPath != newPositions;
                 pendingPrefix = null;
-                pendingFavoringPath = null;
                 activeSnapshot = null;
                 path = newPath;
                 pathCosts = spliced ? null : cumulativeCostsOf(result, newPath.size());
                 executionContext = captureCalculationContext(client, player);
                 partialPath = result.partial;
-                executor.state().onNewPath(newIndex, player.getBlockPos());
+                executor.state().onNewPath(newIndex, MoveGeometry.pathPos(client.world, player));
                 asyncCanFallback = false;
                 nodesExpanded = completion.nodesExpanded;
                 statusText = partialPath ? ("沿部分路径前进（" + result.reason + "）") : "沿路径前进";
@@ -788,6 +1057,11 @@ public final class PathController implements com.autobridge.api.PathingService {
                     InputArbiter.clearMovement();
                     return;
                 }
+                if (fallbackMiningSearch(player, result, reason)) {
+                    executor.releaseJump(client);
+                    InputArbiter.clearMovement();
+                    return;
+                }
                 calcFailedLastTick = true;
                 lastSearchFailure = reason;
                 statusText = failurePrefix() + reason;
@@ -804,13 +1078,77 @@ public final class PathController implements com.autobridge.api.PathingService {
         }
 
         // 4) 执行（走/跑酷/攀爬/游泳/下落/开门/挖掘/放置/立柱/垫脚）——委托 movement 包
-        tickPreplan(client, player);
+        if (task != TaskType.MINE) {
+            tickPreplan(client, player);
+        }
         executor.execute(client, player);
 
         // 5) 路径刚被走完：优先拼接预规划好的下一段，避免“从玩家位置重新搜一遍”
         if (path == null && task != TaskType.NONE && !atGoal(player)) {
             trySplicePreplanned(client, player);
         }
+    }
+
+    /** 当前任务的单次寻路搜索总时长上限。 */
+    private long searchTimeoutNanos() {
+        return task == TaskType.MINE ? MINING_SEARCH_TIMEOUT_NANOS : SEARCH_TIMEOUT_NANOS;
+    }
+
+    /** 挖矿目标变化时回到快速搜索阶段（快速失败后才升级到完整 A*）。 */
+    private void syncMiningSearchPhase() {
+        BlockPos anchor = anchorOf(goal);
+        if (anchor == null) {
+            return;
+        }
+        if (this.miningSearchGoalAnchor == null || !anchor.equals(this.miningSearchGoalAnchor)) {
+            this.miningSearchGoalAnchor = anchor.toImmutable();
+            this.miningFallbackSearch = false;
+            this.planner.reset();
+        }
+    }
+
+    /**
+     * 挖矿快速搜索失败 / 超时 / 只得到部分路径时，切换一次到完整 A*（完整移动类型 + 扩大包围盒）。
+     *
+     * @return {@code true} 表示已接管：调用方直接返回，下一 tick 用完整 A* 重新搜索
+     */
+    private boolean fallbackMiningSearch(ClientPlayerEntity player, PathSearch.Result result, String reason) {
+        if (task != TaskType.MINE || this.miningFallbackSearch) {
+            return false;
+        }
+        this.miningFallbackSearch = true;
+        this.miningSearchGoalAnchor = anchorOf(goal);
+        this.search = null;
+        this.timedSearch = null;
+        this.searchStartNanos = 0L;
+        this.asyncSearchInFlight = false;
+        this.asyncSearchStartNanos = 0L;
+        this.asyncCanFallback = false;
+        this.asyncUsedCacheView = false;
+        this.activeSnapshot = null;
+        this.partialPath = false;
+        this.planner.reset();
+        Log.LOGGER.info("[MiningSearch] fast search -> full A* fallback: reason={} nodes={} partial={} player={}",
+                reason, result == null ? -1 : result.nodesExpanded, result != null && result.partial,
+                player == null ? "-" : MoveGeometry.shortPos(player.getBlockPos()));
+        statusText = "挖掘快速搜索未通（" + reason + "），回退完整 A*...";
+        return true;
+    }
+
+    /**
+     * 区域挖掘中搜索只返回 1~2 个节点的部分路径：说明最近的已知目标被不可破坏方块完全封死，
+     * 继续执行只会原地反复搜索。按寻路失败处理（拉黑最近目标并换下一个）。
+     */
+    private boolean isMiningPartialDeadEnd(ClientPlayerEntity player, PathSearch.Result result) {
+        if (task != TaskType.MINE || result == null || !result.partial || player == null || result.positions.isEmpty()) {
+            return false;
+        }
+        if (result.positions.size() > 2) {
+            return false;
+        }
+        this.mineController.onPathFailed(player.getBlockPos());
+        statusText = this.mineController.statusText();
+        return true;
     }
 
     private boolean isSafeToCancel() {
@@ -852,6 +1190,9 @@ public final class PathController implements com.autobridge.api.PathingService {
         if (task == TaskType.EXPLORE) {
             return "探索失败：";
         }
+        if (task == TaskType.MINE) {
+            return "挖掘寻路失败：";
+        }
         return "无法到达：";
     }
 
@@ -872,6 +1213,8 @@ public final class PathController implements com.autobridge.api.PathingService {
                 stop("跟随目标丢失");
             } else if (task == TaskType.GOTO) {
                 stop("无目标");
+            } else if (task == TaskType.MINE) {
+                stop(mineDoneMessage());
             } else {
                 stop("任务结束");
             }
@@ -893,7 +1236,29 @@ public final class PathController implements com.autobridge.api.PathingService {
         }
     }
 
+    private String mineDoneMessage() {
+        try {
+            MineController.Progress p = this.mineController.getProgress();
+            if (p != null) {
+                if (p.mined() > 0 && p.failures() > 0) {
+                    return "挖掘结束（已挖 " + p.mined() + " 个，失败 " + p.failures() + " 次）";
+                }
+                if (p.mined() > 0) {
+                    return "挖掘完成（已挖 " + p.mined() + " 个）";
+                }
+                if (p.failures() > 0) {
+                    return "挖掘结束（失败 " + p.failures() + " 次）";
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return "挖掘结束";
+    }
+
     private String cancelReason(boolean calcFailed) {
+        if (task == TaskType.MINE) {
+            return calcFailed ? ("挖掘寻路失败：" + lastSearchFailure) : mineDoneMessage();
+        }
         if (task == TaskType.EXPLORE) {
             try {
                 if (exploreProcess.isDone()) {
@@ -993,15 +1358,13 @@ public final class PathController implements com.autobridge.api.PathingService {
                 if (isSafeToCancel()) {
                     clearPathAndSearch(client);
                 }
-                if (task != TaskType.NONE) {
-                    setPaused(true);
-                }
+                InputArbiter.clearMovement();
+                executor.releaseJump(client);
                 return false;
             }
             case REQUEST_PAUSE -> {
-                if (task != TaskType.NONE) {
-                    setPaused(true);
-                }
+                InputArbiter.clearMovement();
+                executor.releaseJump(client);
                 return false;
             }
             case SET_GOAL -> {
@@ -1026,12 +1389,14 @@ public final class PathController implements com.autobridge.api.PathingService {
         executionContext = null;
         partialPath = false;
         pendingPrefix = null;
-        pendingFavoringPath = null;
         search = null;
         if (asyncSearch != null && asyncSearch.isRunning()) {
             asyncSearch.cancel();
         }
         asyncSearchInFlight = false;
+        this.asyncSearchStartNanos = 0L;
+        this.timedSearch = null;
+        this.searchStartNanos = 0L;
         asyncCanFallback = false;
         activeSnapshot = null;
         asyncUsedCacheView = false;
@@ -1046,6 +1411,10 @@ public final class PathController implements com.autobridge.api.PathingService {
         try {
             if (task == TaskType.EXPLORE) {
                 taskLabel = "区域探索";
+                return;
+            }
+            if (task == TaskType.MINE) {
+                taskLabel = "区域挖掘";
                 return;
             }
             String display = processManager.getDisplayName();
@@ -1069,12 +1438,59 @@ public final class PathController implements com.autobridge.api.PathingService {
         statusText = "已到达探索目标，等待下一目标...";
     }
 
+    /**
+     * 区域挖掘到达目标点：站定后由挖掘控制器驱动竖挖/等待掉落物。
+     * 保留当前路径与 breaker 进度，只清移动输入；目标变化时由下一 tick 的寻路命令自然触发重算。
+     */
+    private void handleMineArrival(MinecraftClient client, ClientPlayerEntity player) {
+        executor.releaseJump(client);
+        executor.settleCompletedActions(client, player);
+        InputArbiter.setMovement(0.0F, 0.0F);
+        InputArbiter.setSprinting(false);
+        try {
+            this.mineController.onArrivedAtGoal(client, player);
+        } catch (RuntimeException e) {
+            Log.LOGGER.warn("[Mining] arrival action failed: {}", e.toString());
+        }
+        statusText = this.mineController.statusText();
+    }
+
+    /** 自动补给到达补给箱：清理路径后交给补给控制器开始开箱流程。 */
+    private void handleSupplyArrival(MinecraftClient client, ClientPlayerEntity player) {
+        if (path != null || search != null || asyncSearchInFlight) {
+            clearPathAndSearch(client);
+        }
+        executor.releaseJump(client);
+        InputArbiter.setMovement(0.0F, 0.0F);
+        InputArbiter.setSprinting(false);
+        try {
+            this.supplyController.onArrived(client, player);
+        } catch (RuntimeException e) {
+            Log.LOGGER.warn("[Supply] arrival failed: {}", e.toString());
+        }
+        statusText = this.supplyController.statusText();
+    }
+
     private static BlockPos anchorOf(Goal targetGoal) {
         if (targetGoal instanceof GoalBlock gb) {
             return new BlockPos(gb.getX(), gb.getY(), gb.getZ());
         }
         if (targetGoal instanceof GoalNear gn) {
             return new BlockPos(gn.getX(), gn.getY(), gn.getZ());
+        }
+        if (targetGoal instanceof com.autobridge.path.model.GoalTwoBlocks g2) {
+            return new BlockPos(g2.getX(), g2.getY(), g2.getZ());
+        }
+        if (targetGoal instanceof com.autobridge.path.model.GoalThreeBlocks g3) {
+            return new BlockPos(g3.getX(), g3.getY(), g3.getZ());
+        }
+        if (targetGoal instanceof com.autobridge.path.model.GoalComposite composite) {
+            for (Goal sub : composite.getGoals()) {
+                BlockPos anchor = anchorOf(sub);
+                if (anchor != null) {
+                    return anchor;
+                }
+            }
         }
         return null;
     }
@@ -1185,7 +1601,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             return current;
         }
         if (player != null && player.getBlockX() == target.getX() && player.getBlockZ() == target.getZ()
-                && player.getBlockY() < target.getY()) {
+                && MoveGeometry.pathPos(world, player).getY() < target.getY()) {
             // 已在目标列：交给 tryStartDirectPillar；失败则保持原目标走常规寻路
             return current;
         }
@@ -1201,7 +1617,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             return false;
         }
         BlockPos target = new BlockPos(gb.getX(), gb.getY(), gb.getZ());
-        BlockPos feet = player.getBlockPos();
+        BlockPos feet = MoveGeometry.pathPos(client.world, player);
         if (feet.getX() != target.getX() || feet.getZ() != target.getZ() || target.getY() <= feet.getY()) {
             return false;
         }
@@ -1219,7 +1635,6 @@ public final class PathController implements com.autobridge.api.PathingService {
         }
         search = null;
         pendingPrefix = null;
-        pendingFavoringPath = null;
         path = pillar;
         pathCosts = null;
         executionContext = context;
@@ -1233,39 +1648,26 @@ public final class PathController implements com.autobridge.api.PathingService {
     }
 
     private PathSearch createPathSearch(PathWorldView view, ClientPlayerEntity player, BlockPos start,
-                                        Goal searchGoal, PathFavoring favoring, CalculationContext context) {
+                                        Goal searchGoal, CalculationContext context) {
         Goal effectiveGoal = simplifyGoalForView(view, searchGoal);
         try {
-            if (context != null) {
-                return new PathSearch(view, start, effectiveGoal,
-                        PathingConfig.maxSearchNodes,
-                        PathingConfig.maxFallHeight,
-                        PathingConfig.allowDiagonal,
-                        PathingConfig.allowPlace,
-                        PathingConfig.allowBreak,
-                        PathingConfig.allowDownward,
-                        PathingConfig.allowParkour,
-                        PathingConfig.allowParkourAscend,
-                        PathingConfig.allowSprint && SprintPlanner.canSprint(player),
-                        PathingConfig.allowClimb,
-                        PathingConfig.allowDiagonalVertical,
-                        PathingConfig.allowSwimming && PathingConfig.allowSprint && SprintPlanner.canSprint(player),
-                        favoring, context);
+            if (task == TaskType.MINE) {
+                BlockPos target = anchorOf(searchGoal);
+                if (target != null) {
+                    PurePathSearch.Options options = this.miningFallbackSearch
+                            ? MiningSearchOptions.full(context, start, target,
+                                    PathingConfig.maxSearchNodes, PathingConfig.maxFallHeight,
+                                    com.autobridge.mining.MineConfig.miningSearchWeight)
+                            : MiningSearchOptions.fast(context, start, target, PathingConfig.maxFallHeight,
+                                    com.autobridge.mining.MineConfig.miningSearchWeight);
+                    return new PathSearch(view, start, effectiveGoal, options, context);
+                }
             }
+            BlockPos corridorTarget = PathingConfig.corridorPruning ? anchorOf(effectiveGoal) : null;
             return new PathSearch(view, start, effectiveGoal,
                     PathingConfig.maxSearchNodes,
                     PathingConfig.maxFallHeight,
-                    PathingConfig.allowDiagonal,
-                    PathingConfig.allowPlace,
-                    PathingConfig.allowBreak,
-                    PathingConfig.allowDownward,
-                    PathingConfig.allowParkour,
-                    PathingConfig.allowParkourAscend,
-                    PathingConfig.allowSprint && SprintPlanner.canSprint(player),
-                    PathingConfig.allowClimb,
-                    PathingConfig.allowDiagonalVertical,
-                    PathingConfig.allowSwimming && PathingConfig.allowSprint && SprintPlanner.canSprint(player),
-                    favoring);
+                    context, corridorTarget);
         } catch (RuntimeException e) {
             Log.LOGGER.warn("[Pathing] PathSearch construct failed: {}", e.toString());
             return null;
@@ -1273,18 +1675,18 @@ public final class PathController implements com.autobridge.api.PathingService {
     }
 
     private PathSearch createSyncSearch(MinecraftClient client, ClientPlayerEntity player, Goal searchGoal,
-                                        PathFavoring favoring, CalculationContext context) {
+                                        CalculationContext context) {
         syncSearchUsedCacheView = false;
-        BlockPos start = player.getBlockPos();
+        BlockPos start = MoveGeometry.pathPos(client.world, player);
         boolean allowOpenDoors = PathingConfig.allowOpenDoors;
-        if (!skipCacheViewForNextSearch && !asyncCacheFallback) {
+        boolean liveFastMining = task == TaskType.MINE && !this.miningFallbackSearch;
+        if (!liveFastMining && !skipCacheViewForNextSearch && !asyncCacheFallback) {
             try {
                 WorldCacheService.SearchInputs inputs =
                         WorldCacheService.getInstance().captureForSearch(player, client.world, allowOpenDoors);
                 if (inputs != null && inputs.view() != null
                         && cachedViewContainsStart(inputs.view(), start)) {
-                    PathSearch cached = createPathSearch(inputs.view(), player, start, searchGoal, favoring,
-                            inputs.context() != null ? inputs.context() : context);
+                    PathSearch cached = createPathSearch(inputs.view(), player, start, searchGoal, inputs.context() != null ? inputs.context() : context);
                     if (cached != null) {
                         syncSearchUsedCacheView = true;
                         Log.LOGGER.info("[PathView] sync search using cached view chunks={} bytes={} goal={}",
@@ -1303,7 +1705,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             Log.LOGGER.warn("[Pathing] live world view failed: {}", e.toString());
             return null;
         }
-        return createPathSearch(liveView, player, start, searchGoal, favoring, context);
+        return createPathSearch(liveView, player, start, searchGoal, context);
     }
 
     /**
@@ -1311,11 +1713,15 @@ public final class PathController implements com.autobridge.api.PathingService {
      * 缓存视图优先；缓存覆盖不到目标或捕获失败时回退旧的世界快照；都不行返回 false，
      * 由调用方回退到主线程分片搜索。
      */
-    private boolean tryStartAsyncSearch(MinecraftClient client, ClientPlayerEntity player, PathFavoring favoring) {
+    private boolean tryStartAsyncSearch(MinecraftClient client, ClientPlayerEntity player) {
+        if (task == TaskType.MINE && !this.miningFallbackSearch) {
+            // 挖矿快速搜索只搜 5000 节点，直接用主线程实时视图（避免缓存视图的缺口/陈旧数据把它逼到回退）
+            return false;
+        }
         if (!PathingConfig.useAsyncSearch || asyncFallbackMode || client.world == null) {
             return false;
         }
-        BlockPos start = player.getBlockPos();
+        BlockPos start = MoveGeometry.pathPos(client.world, player);
         Goal searchGoal = effectiveSearchGoal(client.world, player, goal);
         BlockPos ga = anchorOf(searchGoal);
         if (ga == null) {
@@ -1332,7 +1738,7 @@ public final class PathController implements com.autobridge.api.PathingService {
                         && cachedViewContainsStart(inputs.view(), start)) {
                     CachedPathWorldView view = inputs.view();
                     CalculationContext cacheContext = inputs.context() != null ? inputs.context() : context;
-                    PathSearch cachedTask = createPathSearch(view, player, start, searchGoal, favoring, cacheContext);
+                    PathSearch cachedTask = createPathSearch(view, player, start, searchGoal, cacheContext);
                     if (cachedTask != null) {
                         if (asyncSearch == null) {
                             asyncSearch = new AsyncPathSearch("AutoBridge-AsyncPathSearch");
@@ -1417,7 +1823,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             asyncSearch.cancel();
             return false;
         }
-        PathSearch asyncTask = createPathSearch(snapshot, player, start, searchGoal, favoring, context);
+        PathSearch asyncTask = createPathSearch(snapshot, player, start, searchGoal, context);
         if (asyncTask == null || !asyncSearch.submit(asyncTask)) {
             return false;
         }
@@ -1480,7 +1886,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             }
             CalculationContext context = inputs.context() != null
                     ? inputs.context() : captureCalculationContext(client, player);
-            PathSearch preSearch = createPathSearch(inputs.view(), player, start, this.goal, null, context);
+            PathSearch preSearch = createPathSearch(inputs.view(), player, start, this.goal, context);
             if (preSearch == null) {
                 this.planner.defer(PREPLAN_CAPTURE_BACKOFF_MILLIS);
                 return;
@@ -1521,7 +1927,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             this.planner.discard("预规划段过短");
             return false;
         }
-        BlockPos playerPos = player.getBlockPos();
+        BlockPos playerPos = MoveGeometry.pathPos(client.world, player);
         int onSegment = seg.positions.indexOf(playerPos);
         if (onSegment < 0) {
             this.planner.discard("起点不吻合");
@@ -1536,7 +1942,6 @@ public final class PathController implements com.autobridge.api.PathingService {
         this.executionContext = captureCalculationContext(client, player);
         this.partialPath = used.partial;
         this.pendingPrefix = null;
-        this.pendingFavoringPath = null;
         this.search = null;
         this.executor.state().onNewPath(newIndex, playerPos);
         this.statusText = this.partialPath
@@ -1591,7 +1996,8 @@ public final class PathController implements com.autobridge.api.PathingService {
         // 保留到“玩家当前所在节点”为止的前缀：新路径的起点与它重合时就能无缝拼上（Baritone SplicedPath 的等价近似）
         List<BlockPos> prefix = null;
         List<BlockPos> previousPath = (this.path != null && !this.path.isEmpty()) ? new ArrayList<>(this.path) : null;
-        BlockPos playerPos = client != null && client.player != null ? client.player.getBlockPos() : null;
+        BlockPos playerPos = client != null && client.player != null
+                ? MoveGeometry.pathPos(client.world, client.player) : null;
         if (this.path != null && !this.path.isEmpty() && playerPos != null) {
             int end = Math.min(st.pathIndex, this.path.size() - 1);
             for (int i = end; i >= 0; i--) {
@@ -1624,11 +2030,9 @@ public final class PathController implements com.autobridge.api.PathingService {
         }
         if (st.localReplans > MAX_LOCAL_REPLANS || st.replanStreak > MAX_REPLAN_STREAK) {
             this.pendingPrefix = null;
-            this.pendingFavoringPath = null;
             stop(reason);
         } else {
             this.pendingPrefix = prefix;
-            this.pendingFavoringPath = lookaheadReplan ? null : previousPath;
             this.statusText = "局部重算：" + reason;
         }
     }
@@ -1639,6 +2043,8 @@ public final class PathController implements com.autobridge.api.PathingService {
             processManager.requestStop();
         } catch (RuntimeException ignored) {
         }
+        this.mineController.reset();
+        this.supplyController.reset(client);
         if (pathOwnsCameraSplit && client != null && client.player != null) {
             CameraSplit.end(client.player);
             CameraSplit.reset();
@@ -1655,6 +2061,11 @@ public final class PathController implements com.autobridge.api.PathingService {
             asyncSearch.cancel();
         }
         asyncSearchInFlight = false;
+        this.asyncSearchStartNanos = 0L;
+        this.timedSearch = null;
+        this.searchStartNanos = 0L;
+        this.miningFallbackSearch = false;
+        this.miningSearchGoalAnchor = null;
         asyncCanFallback = false;
         asyncFallbackMode = false;
         activeSnapshot = null;
@@ -1667,7 +2078,6 @@ public final class PathController implements com.autobridge.api.PathingService {
         pathCosts = null;
         executionContext = null;
         pendingPrefix = null;
-        pendingFavoringPath = null;
         partialPath = false;
         followTargetId = -1;
         nodesExpanded = 0;
@@ -1768,6 +2178,10 @@ public final class PathController implements com.autobridge.api.PathingService {
             stop("已到达目的地");
         } else if (task == TaskType.EXPLORE) {
             handleExploreArrival(client, player);
+        } else if (task == TaskType.MINE) {
+            handleMineArrival(client, player);
+        } else if (task == TaskType.SUPPLY) {
+            handleSupplyArrival(client, player);
         } else {
             search = null;
             path = null;
@@ -1798,6 +2212,10 @@ public final class PathController implements com.autobridge.api.PathingService {
                 stop("已到达目的地");
             } else if (task == TaskType.EXPLORE) {
                 handleExploreArrival(client, player);
+            } else if (task == TaskType.MINE) {
+                handleMineArrival(client, player);
+            } else if (task == TaskType.SUPPLY) {
+                handleSupplyArrival(client, player);
             } else {
                 statusText = "跟随中（已到达范围内）";
             }
@@ -1820,7 +2238,7 @@ public final class PathController implements com.autobridge.api.PathingService {
         if (goal == null) {
             return false;
         }
-        BlockPos pos = player.getBlockPos();
+        BlockPos pos = MoveGeometry.pathPos(player.getWorld(), player);
         if (!goal.isInGoal(pos)) {
             return false;
         }
@@ -1828,7 +2246,7 @@ public final class PathController implements com.autobridge.api.PathingService {
             return true;
         }
         // 水中目标（例如水面/水下可站立列）：游泳时不会处于 onGround，但到达目标格且人在水里就算到达
-        return MoveGeometry.isPlayerInWater(player.getWorld(), player, pos)
+        return MoveGeometry.isPlayerInWater(player.getWorld(), player, player.getBlockPos())
                 && MoveGeometry.isSwimTarget(player.getWorld(), pos);
     }
 }

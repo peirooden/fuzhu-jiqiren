@@ -18,17 +18,15 @@ import com.autobridge.path.process.ChunkExplorationView;
  * <ul>
  *   <li>覆盖范围不再局限于一次主线程捕获的矩形区域，而是缓存里所有已探索区块（长距离视图，区块间自然连通，
  *       未缓存的区块形成“墙”）；</li>
- *   <li>不保存逐格挖掘代价与灵魂沙/岩浆块信息：{@link #getBreakCost} 对可破坏格返回接口默认值
- *       {@link ActionCosts#BREAK_BLOCK_COST} + {@link ActionCosts#BREAK_ADDITIONAL_PENALTY}；
- *       精确耗时应通过 {@code CalculationContext} 或实时快照视图获取；</li>
+ *   <li>不保存逐格挖掘代价与灵魂沙/岩浆块信息：{@link #getBreakCost} 对可破坏格返回接口默认基础值
+ *       {@link ActionCosts#BREAK_BLOCK_COST}；精确耗时应通过 {@code CalculationContext} 或实时快照视图获取；</li>
  *   <li>缓存数据是捕获时刻的切片：之后的方块变化需由 {@code WorldCacheService.invalidateChunk} 失效并重捕。</li>
  * </ul>
  */
 public final class CachedPathWorldView implements PathWorldView, ChunkExplorationView {
 
     /** 无逐格代价时 {@link #getBreakCost} 的兜底值（与 PathWorldView 默认实现一致）。 */
-    private static final double DEFAULT_BREAK_COST =
-            ActionCosts.BREAK_BLOCK_COST + ActionCosts.BREAK_ADDITIONAL_PENALTY;
+    private static final double DEFAULT_BREAK_COST = ActionCosts.BREAK_BLOCK_COST;
 
     private final Long2ObjectOpenHashMap<PathChunkData> chunks;
     private final int bottomY;

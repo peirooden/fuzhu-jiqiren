@@ -3,15 +3,18 @@ package com.autobridge.mixin;
 import com.autobridge.core.CameraSplit;
 import com.autobridge.core.SmoothAim;
 import com.autobridge.core.VanillaInteraction;
+import com.autobridge.visual.VisualController;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.GameRenderer;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 准星射线（{@code crosshairTarget}）始终用玩家的自由视角，而不是实体朝向。
@@ -44,6 +47,14 @@ public class GameRendererMixin {
     @Inject(method = "render(Lnet/minecraft/client/render/RenderTickCounter;Z)V", at = @At("HEAD"))
     private void autobridge$updateSmoothAim(RenderTickCounter counter, boolean tick, CallbackInfo ci) {
         SmoothAim.update();
+    }
+
+    @Inject(method = "getNightVisionStrength", at = @At("HEAD"), cancellable = true)
+    private static void autobridge$nightVision(LivingEntity entity, float tickDelta,
+                                               CallbackInfoReturnable<Float> cir) {
+        if (VisualController.isNightVisionActive()) {
+            cir.setReturnValue(1.0F);
+        }
     }
 
     @Inject(method = "updateCrosshairTarget(F)V", at = @At("HEAD"))

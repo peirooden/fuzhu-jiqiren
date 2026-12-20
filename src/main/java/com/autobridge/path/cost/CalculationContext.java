@@ -392,19 +392,28 @@ public final class CalculationContext {
     }
 
     /**
-     * 用只读世界视图取某格的挖掘代价：不额外叠加惩罚（视图的 {@link PathWorldView#getBreakCost}
-     * 已按契约包含 {@link ActionCosts#BREAK_ADDITIONAL_PENALTY}），只做允许挖掘与有限值检查。
+     * 用只读世界视图取某格的挖掘总代价：
+     * 视图返回基础动作代价（挖掘耗时 + 切换工具 + 工具耐久 + 掉落物处理），
+     * 这里再叠加可配置的额外偏好惩罚 {@link #breakBlockAdditionalPenalty()}。
      * 不可挖掘 / 不可破坏格返回 {@link ActionCosts#COST_INF}。
      */
     public double breakCostAt(PathWorldView world, int x, int y, int z) {
         if (!this.options.allowBreak() || world == null) {
             return ActionCosts.COST_INF;
         }
-        double cost = world.getBreakCost(x, y, z);
-        if (!Double.isFinite(cost) || cost <= 0.0D || cost >= ActionCosts.COST_INF) {
+        double base = world.getBreakCost(x, y, z);
+        if (!Double.isFinite(base) || base <= 0.0D || base >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
         }
-        return cost;
+        double penalty = this.options.breakBlockAdditionalPenalty();
+        if (!Double.isFinite(penalty) || penalty < 0.0D) {
+            penalty = 0.0D;
+        }
+        double total = base + penalty;
+        if (!Double.isFinite(total) || total <= 0.0D || total >= ActionCosts.COST_INF) {
+            return ActionCosts.COST_INF;
+        }
+        return total;
     }
 
     /** 对应 Baritone {@code breakCostMultiplierAt}：允许挖掘返回 1.0，否则 {@link ActionCosts#COST_INF}。 */

@@ -1,6 +1,7 @@
 package com.autobridge.core;
 
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.attribute.EntityAttributes;
 
 /**
  * 移动速度写入仲裁：每 tick 只有一个来源能写 forwardSpeed / sidewaysSpeed。
@@ -50,11 +51,22 @@ public final class InputArbiter {
     /** 仅在 ClientPlayerEntityMixin 的 tickNewAi RETURN 调用。 */
     public static void applyMovement(ClientPlayerEntity player) {
         if (overrideActive) {
+            // 世界空间向量直接写入 forwardSpeed/sidewaysSpeed，绕过了原版 input.tick 的潜行减速；
+            // 这里按原版 PLAYER_SNEAKING_SPEED 属性补上，使潜行时的速度与手动潜行一致。
+            double speedScale = 1.0D;
+            if (player.isSneaking()) {
+                speedScale = player.getAttributeValue(EntityAttributes.PLAYER_SNEAKING_SPEED);
+                if (!Double.isFinite(speedScale) || speedScale <= 0.0D) {
+                    speedScale = 0.3D;
+                }
+            }
+            double wx = worldX * speedScale;
+            double wz = worldZ * speedScale;
             double er = Math.toRadians(player.getYaw());
             double sinE = Math.sin(er);
             double cosE = Math.cos(er);
-            double nf = -worldX * sinE + worldZ * cosE;
-            double ns = worldX * cosE + worldZ * sinE;
+            double nf = -wx * sinE + wz * cosE;
+            double ns = wx * cosE + wz * sinE;
             player.forwardSpeed = (float) nf;
             player.sidewaysSpeed = (float) ns;
             return;

@@ -6,14 +6,18 @@
   "client": [
     "CameraMixin",
     "ClientPlayerEntityMixin",
+    "ClientPlayerInteractionManagerMixin",
     "EntityAccessor",
+    "GameOptionsMixin",
     "GameRendererMixin",
     "HeldItemRendererMixin",
     "KeyBindingAccessor",
+    "LightmapTextureManagerMixin",
     "LivingEntityRendererMixin",
     "MinecraftClientMixin",
     "MouseMixin",
-    "PlayerEntityClipMixin"
+    "PlayerEntityClipMixin",
+    "SimpleOptionMixin"
   ],
   "injectors": {
     "defaultRequire": 1

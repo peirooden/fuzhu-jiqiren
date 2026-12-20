@@ -109,8 +109,7 @@ public final class PathSnapshotWorldView implements PathWorldView {
     private static final float NO_BREAK_COST = 0.0F;
 
     /** 无工具信息时 {@link #getBreakCost} 的兜底值（与 {@link PathWorldView} 的默认实现一致）。 */
-    private static final double DEFAULT_BREAK_COST =
-            ActionCosts.BREAK_BLOCK_COST + ActionCosts.BREAK_ADDITIONAL_PENALTY;
+    private static final double DEFAULT_BREAK_COST = ActionCosts.BREAK_BLOCK_COST;
 
     /** 允许的最大水平半径（区块数）：再大就会显著拖慢主线程捕获。 */
     public static final int MAX_RADIUS_CHUNKS = 8;

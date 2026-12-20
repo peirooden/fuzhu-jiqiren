@@ -9,12 +9,22 @@ import com.autobridge.control.ControlBridge;
 import com.autobridge.core.BridgeController;
 import com.autobridge.core.FreeCamera;
 import com.autobridge.core.VanillaInteraction;
+import com.autobridge.food.AutoEat;
+import com.autobridge.food.EatConfig;
 import com.autobridge.map.ConfluxMapIntegration;
 import com.autobridge.map.MapActionExecutor;
+import com.autobridge.mining.MineConfig;
+import com.autobridge.mining.MineMapExecutor;
+import com.autobridge.supply.CraftingRecipeIndex;
+import com.autobridge.supply.SupplyChestCache;
+import com.autobridge.supply.SupplyConfig;
+import com.autobridge.supply.SupplyMapMarkers;
 import com.autobridge.path.PathController;
 import com.autobridge.path.world.WorldCacheService;
 import com.autobridge.util.DebugHud;
 import com.autobridge.core.KeyBindings;
+import com.autobridge.ui.MineRenderer;
+import com.autobridge.visual.VisualConfig;
 import com.autobridge.ui.PathHud;
 import com.autobridge.ui.PathRenderer;
 import com.autobridge.ui.PathingPanelScreen;
@@ -45,11 +55,18 @@ public class AutoBridgeClient implements ClientModInitializer {
         com.autobridge.util.Log.setDebugEnabled(Edition.DEV);
         BridgeConfig.load();
         PathingConfig.load();
+        MineConfig.load();
+        EatConfig.load();
+        VisualConfig.load();
+        SupplyConfig.load();
+        SupplyChestCache.load();
+        SupplyMapMarkers.register();
         ControlBridgeConfig.load();
         new ConfluxMapClient().onInitializeClient();
         ConfluxMapIntegration.onInitialize();
         KeyBindings.register();
         PathRenderer.register();
+        MineRenderer.register();
 
         // 服务注册：下层模块通过 api.Services 访问，不再直接引用实现类
         com.autobridge.api.Services.registerPathing(PathController.INSTANCE);
@@ -58,8 +75,10 @@ public class AutoBridgeClient implements ClientModInitializer {
         com.autobridge.api.ControlStatusHolder.register(ControlBridge.STATUS_ADAPTER);
 
         ClientTickEvents.START_CLIENT_TICK.register(client -> VanillaInteraction.beginTick());
+        ClientTickEvents.START_CLIENT_TICK.register(SupplyChestCache::tick);
         ClientTickEvents.START_CLIENT_TICK.register(FreeCamera::tick);
         ClientTickEvents.START_CLIENT_TICK.register(ControlBridge::tickStart);
+        ClientTickEvents.START_CLIENT_TICK.register(MineMapExecutor.INSTANCE::tick);
         ClientTickEvents.START_CLIENT_TICK.register(CONTROLLER::tickStart);
         ClientTickEvents.START_CLIENT_TICK.register(PathController.INSTANCE::tickStart);
         ClientTickEvents.START_CLIENT_TICK.register(AiControl::tick);
@@ -77,6 +96,7 @@ public class AutoBridgeClient implements ClientModInitializer {
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
             ControlBridge.stop();
+            SupplyChestCache.save();
             try {
                 WorldCacheService.getInstance().shutdown();
             } catch (RuntimeException e) {
@@ -84,6 +104,10 @@ public class AutoBridgeClient implements ClientModInitializer {
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            AutoEat.INSTANCE.reset(client);
+            MineMapExecutor.INSTANCE.reset();
+            CraftingRecipeIndex.invalidate();
+            SupplyChestCache.save();
             try {
                 WorldCacheService.getInstance().shutdown();
             } catch (RuntimeException e) {

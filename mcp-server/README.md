@@ -167,6 +167,9 @@ claude mcp add autobridge --scope user -- python "D:\1.20.1fabric自动搭路模
 | `follow_entity` | `entity_id` | 用寻路跟随实体 |
 | `navigation_status` | 无 | 当前寻路任务/状态/目标/路径信息 |
 | `stop_navigation` | 无 | 停止寻路任务 |
+| `start_mining` | `radius`、`down`、`up`、`mode`(`ores`/`all`)、`collect_drops`、`x`/`y`/`z`（都可选，默认用配置与玩家当前位置） | 开始区域挖掘/自动采集 |
+| `stop_mining` | 无 | 停止区域挖掘 |
+| `mining_status` | 无 | 查询区域挖掘进度/当前目标/失败数 |
 | `send_chat` | `message`（≤256 字符） | 以玩家身份发聊天或命令（`/`开头） |
 | `stop_all` | 无 | 停止移动 + 寻路 + 自动搭路并退出自由视角 |
 | `open_panel` | `page`（0~5，默认 0） | 打开 AutoBridge 面板对应页；`page=5` 打开 Conflux 全屏地图 |

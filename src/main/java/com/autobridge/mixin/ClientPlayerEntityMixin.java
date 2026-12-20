@@ -62,7 +62,9 @@ public class ClientPlayerEntityMixin {
         if (FreeCamera.isActive()) {
             return;
         }
-        if (InputArbiter.hasMovementOverride() || InputArbiter.isSprintingRequested()) {
+        // 潜行时保留原版 input.tick 应用过的减速系数，不强制拉满前进输入。
+        if ((InputArbiter.hasMovementOverride() || InputArbiter.isSprintingRequested())
+                && !player.isSneaking()) {
             if (player.input != null) {
                 player.input.movementForward = Math.max(player.input.movementForward, 1.0F);
             }

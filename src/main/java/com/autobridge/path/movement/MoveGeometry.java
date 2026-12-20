@@ -8,6 +8,7 @@ import net.minecraft.block.BlockState;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.shape.VoxelShape;
 import net.minecraft.world.World;
 
 import com.autobridge.path.model.PathBlockRules;
@@ -28,6 +29,31 @@ public final class MoveGeometry {
 
     public static String shortPos(BlockPos pos) {
         return pos == null ? "-" : "(" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + ")";
+    }
+
+    /**
+     * 寻路节点空间中的玩家位置。
+     *
+     * <p>寻路节点表示“脚上方的空气格”：支撑方块在 {@code node.down()}，所以站在满方块上时
+     * 节点 y = 方块 y + 1。但耕地、土径、灵魂沙、箱子、地毯、底部台阶等低矮可站立方块的顶面不足 1 格，
+     * 玩家脚底仍落在支撑方块自身坐标内，直接取 {@code player.getBlockPos()} 会比路径节点少 1 格，
+     * 导致执行层误以为每一步都是上台阶并反复起跳。这里在落地且脚下是低矮可站立方块时把 y 修正回路径空间。
+     */
+    public static BlockPos pathPos(World world, ClientPlayerEntity player) {
+        if (player == null) {
+            return null;
+        }
+        BlockPos raw = player.getBlockPos();
+        if (world == null || !player.isOnGround()) {
+            return raw;
+        }
+        if (PathBlockRules.canWalkOn(world, raw)) {
+            VoxelShape shape = world.getBlockState(raw).getCollisionShape(world, raw);
+            if (!shape.isEmpty() && shape.getMax(Direction.Axis.Y) < 0.999D) {
+                return raw.up();
+            }
+        }
+        return raw;
     }
 
     public static String blockId(World world, BlockPos pos) {
@@ -98,6 +124,13 @@ public final class MoveGeometry {
         }
         return PathBlockRules.isClimbable(world.getBlockState(from))
                 && PathBlockRules.isClimbable(world.getBlockState(to));
+    }
+
+    /** 立柱步：同列竖直上升 1 格（在脚下垫一块再跳上去）。 */
+    public static boolean isPillarStep(BlockPos from, BlockPos to) {
+        return from != null && to != null
+                && from.getX() == to.getX() && from.getZ() == to.getZ()
+                && to.getY() == from.getY() + 1;
     }
 
     /** 跑酷步：水平直线跨 2 格以上（同层或上跳一格）。 */

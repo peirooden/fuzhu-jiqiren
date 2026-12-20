@@ -14,6 +14,7 @@ import net.minecraft.block.FallingBlock;
 import net.minecraft.block.FenceGateBlock;
 import net.minecraft.block.InfestedBlock;
 import net.minecraft.block.LadderBlock;
+import net.minecraft.block.FluidBlock;
 import net.minecraft.block.PistonExtensionBlock;
 import net.minecraft.block.PlantBlock;
 import net.minecraft.block.PointedDripstoneBlock;
@@ -30,6 +31,7 @@ import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.fluid.FlowableFluid;
 import net.minecraft.fluid.FluidState;
+import net.minecraft.item.ItemStack;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.state.property.Properties;
@@ -705,39 +707,37 @@ public final class PathBlockRules {
     }
 
     /**
-     * 判断该格六个相邻格（上下左右前后）中，是否有任意一格含非空流体状态
-     * （水、岩浆、流水，以及含水方块），用于 {@link #canBreak} 的“开墙灌水/流岩浆”安全规则。
-     *
-     * <p>安全理由：在寻路中挖掉一格等于在墙或堤坝上开口。如果相邻格已经是水体/岩浆（哪怕是
-     * 流动中的一格，或只是“含水”的实体方块），挖开这一格后流体会立刻沿压力差流入玩家所在的
-     * 空间，把玩家冲走、推向岩浆或被淹溺；岩浆还会造成直接伤害并点燃周围。因此这类方块整体
-     * 视为不可破坏，让寻路器另寻通路（例如绕过、走上方），而不是冒险开挖。
-     *
-     * <p>判定只看 {@code getFluidState().isEmpty()}：对纯流体方块（水/岩浆源与流水）和含水方块
-     * （waterlogged，如含水楼梯、含水台阶、含水的墙）都返回非空，正好覆盖“会流动/会蔓延”的所有情形。
-     * 六个方向取自 {@link Direction#values()}（{@code DOWN, UP, NORTH, SOUTH, WEST, EAST}）。
-     *
-     * <p>Baritone 的对应思路是 {@code avoidAdjacentBreaking}：它区分“正上方”和“水平相邻”，
-     * 并且对纯液体还看液面是否为源头；本模组不区分方向与液面，六个方向一律按“相邻有流体就不挖”，
-     * 比 Baritone 更保守（也覆盖含水方块这类 Baritone 只看 {@code LiquidBlock} 时会放过的情形）。
-     *
-     * <p>越界安全：若相邻格落在世界高度（或水平边界）之外，用
-     * {@link World#isInBuildLimit(BlockPos)} 跳过，绝不读取越界坐标的方块状态
-     * （世界底部之下/世界顶部之上不存在流体；视界外也无需推断）。
-     *
-     * @param world 客户端/服务端世界（只应主线程调用）
-     * @param pos   待挖掘（或待判定）的方块坐标
-     * @return 只要有一个相邻格含流体状态就返回 {@code true}
+     * 挖开 {@code pos} 后是否会有流体流入（对齐 Baritone {@code avoidAdjacentBreaking}）：
+     * 正上方任何流体都会向下灌；水平相邻的纯液体只在是源头、或非源头但下方不是液体（会水平流开）时避免；
+     * 其余含水方块/流体状态也视为会蔓延。
      */
     public static boolean hasAdjacentFluid(World world, BlockPos pos) {
+        BlockPos above = pos.up();
+        if (world.isInBuildLimit(above)) {
+            BlockState aboveState = world.getBlockState(above);
+            if (!aboveState.getFluidState().isEmpty()) {
+                return true;
+            }
+        }
         for (Direction direction : Direction.values()) {
+            if (!direction.getAxis().isHorizontal()) {
+                continue;
+            }
             BlockPos neighbor = pos.offset(direction);
             if (!world.isInBuildLimit(neighbor)) {
-                continue; // 越界相邻格：不存在流体，跳过以避免读取越界坐标
+                continue;
             }
             BlockState neighborState = world.getBlockState(neighbor);
-            if (!neighborState.getFluidState().isEmpty()) {
-                // 水/岩浆/流水，以及含水方块（其方块状态携带非空流体状态）
+            if (neighborState.getBlock() instanceof FluidBlock) {
+                int level = neighborState.getFluidState().getLevel();
+                if (level == FLUID_FULL_LEVEL) {
+                    return true; // 源头会水平流开
+                }
+                BlockPos below = neighbor.down();
+                if (!world.isInBuildLimit(below) || !(world.getBlockState(below).getBlock() instanceof FluidBlock)) {
+                    return true; // 非源头但下方不是液体：会向侧面流
+                }
+            } else if (!neighborState.getFluidState().isEmpty()) {
                 return true;
             }
         }
@@ -770,12 +770,19 @@ public final class PathBlockRules {
     }
 
     /**
-     * 挖掉该格方块所需的总 tick（A* 代价，含 {@link ActionCosts#BREAK_ADDITIONAL_PENALTY}）；
-     * 不可破坏时返回 {@code -1}。
+     * 挖掉该格方块的<b>基础动作代价</b>（tick）；不可破坏时返回 {@code -1}。
      *
-     * <p>有玩家时用原版 {@code calcBlockBreakingDelta}（会考虑工具、效率、水下/空中惩罚）估算：
-     * {@code ticks = ceil(1 / delta)}；玩家为 {@code null}（无工具信息）时用硬度近似 {@code max(1, hardness * 20)}。
-     * 结果统一封顶到 {@value #MAX_BREAK_TICKS} tick（外加惩罚）并保证有限，避免黑曜石等给出天文数字。
+     * <p>组成（不含由寻路偏好配置叠加的 {@code breakBlockAdditionalPenalty}）：
+     * <ul>
+     *   <li>原版挖掘耗时：有玩家时用 {@code calcBlockBreakingDelta}（工具、效率、水下/空中惩罚），
+     *       {@code ceil(1 / delta)}；无玩家信息时用硬度近似 {@code max(1, hardness * 20)}；</li>
+     *   <li>切换工具：最佳工具不在当前快捷栏槽位时加 {@link ActionCosts#TOOL_SWITCH_COST}；</li>
+     *   <li>工具耐久：按 {@link ActionCosts#TOOL_REPLACEMENT_COST} / 最大耐久均摊，
+     *       只剩最后 1 点耐久时再叠加 {@link ActionCosts#TOOL_BREAK_RISK_COST}；</li>
+     *   <li>掉落物：每破坏一个方块加 {@link ActionCosts#BREAK_DROP_COST}。</li>
+     * </ul>
+     *
+     * <p>结果统一封顶到 {@value #MAX_BREAK_TICKS} tick 并保证有限，避免黑曜石等给出天文数字。
      */
     public static double breakCostTicks(ClientPlayerEntity player, ClientWorld world, BlockPos pos) {
         if (!canBreak(world, pos)) {
@@ -783,26 +790,43 @@ public final class PathBlockRules {
         }
         BlockState state = world.getBlockState(pos);
         double ticks;
+        double extra = ActionCosts.BREAK_DROP_COST;
         if (player != null) {
             // 近似 Baritone ToolSet：允许从快捷栏挑最快工具，而不是只看当前手持物。
-            float delta = state.calcBlockBreakingDelta(player, world, pos);
             PlayerInventory inv = player.getInventory();
             int originalSlot = inv.selectedSlot;
+            float bestDelta = state.calcBlockBreakingDelta(player, world, pos);
+            int bestSlot = originalSlot;
             for (int i = 0; i < 9; i++) {
                 if (i == originalSlot) {
                     continue;
                 }
                 inv.selectedSlot = i;
                 float candidate = state.calcBlockBreakingDelta(player, world, pos);
-                if (candidate > delta) {
-                    delta = candidate;
+                if (candidate > bestDelta + 1.0E-9F) {
+                    bestDelta = candidate;
+                    bestSlot = i;
                 }
             }
             inv.selectedSlot = originalSlot;
-            if (!Float.isFinite(delta) || delta <= 0.0F) {
+            if (!Float.isFinite(bestDelta) || bestDelta <= 0.0F) {
                 return -1.0D;
             }
-            ticks = Math.ceil(1.0D / (double) delta);
+            ticks = Math.ceil(1.0D / (double) bestDelta);
+            if (bestSlot != originalSlot) {
+                extra += ActionCosts.TOOL_SWITCH_COST;
+            }
+            ItemStack tool = inv.main.get(bestSlot);
+            if (tool != null && !tool.isEmpty() && tool.isDamageable()) {
+                int maxDamage = tool.getMaxDamage();
+                if (maxDamage > 0) {
+                    extra += ActionCosts.TOOL_REPLACEMENT_COST / maxDamage;
+                    int remaining = maxDamage - tool.getDamage();
+                    if (remaining <= 1) {
+                        extra += ActionCosts.TOOL_BREAK_RISK_COST;
+                    }
+                }
+            }
         } else {
             float hardness = state.getHardness(world, pos);
             if (hardness < 0.0F) {
@@ -810,13 +834,13 @@ public final class PathBlockRules {
             }
             ticks = Math.max(1.0D, (double) hardness * 20.0D);
         }
-        if (!Double.isFinite(ticks)) {
+        if (!Double.isFinite(ticks) || !Double.isFinite(extra)) {
             return -1.0D;
         }
         if (ticks > MAX_BREAK_TICKS) {
             ticks = MAX_BREAK_TICKS;
         }
-        return ticks + ActionCosts.BREAK_ADDITIONAL_PENALTY;
+        return ticks + extra;
     }
 
     // ------------------------------------------------------------------

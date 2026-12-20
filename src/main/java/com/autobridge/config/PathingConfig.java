@@ -91,6 +91,41 @@ public final class PathingConfig {
     /** 跑酷落点放置权重：0 禁用（默认），10 最高。 */
     public static int parkourPlaceWeight = 0;
 
+    /** 通用寻路加权 A* 的启发式倍率范围与默认值（与挖矿专用权重分开）。 */
+    public static final double MIN_HEURISTIC_WEIGHT = 1.0D;
+    public static final double MAX_HEURISTIC_WEIGHT = 4.0D;
+    public static final double DEFAULT_HEURISTIC_WEIGHT = 3.5D;
+
+    /** 每挖掉一个方块额外附加的偏好惩罚（tick/块）。 */
+    public static final double MIN_BREAK_PENALTY = 0.0D;
+    public static final double MAX_BREAK_PENALTY = 40.0D;
+    public static final double DEFAULT_BREAK_PENALTY = 10.0D;
+
+    /** 每次跳跃（上台阶/斜上/跑酷等）额外附加的偏好惩罚（tick）。 */
+    public static final double MIN_JUMP_PENALTY = 0.0D;
+    public static final double MAX_JUMP_PENALTY = 20.0D;
+    public static final double DEFAULT_JUMP_PENALTY = 8.0D;
+
+    /** 水格与非水格之间切换的额外偏好惩罚（tick/次）。 */
+    public static final double MIN_WATER_TRANSITION_PENALTY = 0.0D;
+    public static final double MAX_WATER_TRANSITION_PENALTY = 40.0D;
+    public static final double DEFAULT_WATER_TRANSITION_PENALTY = 10.0D;
+
+    /** 通用寻路加权 A* 启发式倍率：1.0 近似标准 A*，4.0 最贪心；默认 3.5。 */
+    public static double heuristicWeight = DEFAULT_HEURISTIC_WEIGHT;
+
+    /** 挖掘额外偏好惩罚（tick/块）：叠加在挖掘耗时、换工具、耐久、掉落处理之上。 */
+    public static double breakBlockAdditionalPenalty = DEFAULT_BREAK_PENALTY;
+
+    /** 跳跃额外偏好惩罚（tick/次）。 */
+    public static double jumpPenalty = DEFAULT_JUMP_PENALTY;
+
+    /** 水陆切换额外偏好惩罚（tick/次）：避免岸边/水面之间频繁上岸下水。 */
+    public static double waterTransitionPenalty = DEFAULT_WATER_TRANSITION_PENALTY;
+
+    /** 是否启用起终点走廊裁剪（窄走廊 → 宽走廊 → 不裁剪自动放宽）。 */
+    public static boolean corridorPruning = true;
+
     /** 是否允许在下落时用落地水桶抵消摔落（需要快捷栏/副手水桶且不在下界）。 */
     public static boolean allowWaterBucketFall = true;
 
@@ -129,6 +164,35 @@ public final class PathingConfig {
 
     /** 判定卡住的 tick 数。 */
     public static int stuckTicks = 50;
+
+    /**
+     * 诊断开关：每次切换到新的路径节点时，把「当前坐标 + 接下来最多 15 个节点」打到日志。
+     *
+     * <p>用于确认搜索规划出的路径形状（是否之字形、是否含对角、脚位是否正确），
+     * 排查执行层的搭桥问题时必开。默认关闭以免刷屏。
+     */
+    public static boolean debugPathPlan = true;
+
+    /**
+     * 瞄准平滑的水平转向加速度上限（度/秒²）。
+     *
+     * <p>平滑器<b>不设固定角速度上限</b>，允许的速度完全由这里和剩余角度决定：
+     * {@code v_max = sqrt(2·a·|err|)}。因此调大这个值会让大角度转向更快、小角度修正也会更利落。
+     * jerk 上限按 30× 自动跟随，保证 S 曲线形状不变。
+     */
+    public static double smoothYawAccelMax = 4000.0D;
+
+    /**
+     * 瞄准平滑的俯仰加速度上限（度/秒²）。语义同 {@link #smoothYawAccelMax}，
+     * 默认比水平更柔（俯仰大幅摆动更容易让人晕）。
+     */
+    public static double smoothPitchAccelMax = 2000.0D;
+
+    /** 瞄准加速度的合法区间（度/秒²）。低于下界会让平滑器转不动。 */
+    public static final double MIN_SMOOTH_ACCEL = 100.0D;
+
+    /** 瞄准加速度上限的调试余量。 */
+    public static final double MAX_SMOOTH_ACCEL = 100_000.0D;
 
     private PathingConfig() {
     }
@@ -174,6 +238,15 @@ public final class PathingConfig {
         parkourWeight = readWeight(props, "parkourWeight", parkourWeight);
         placeWeight = readWeight(props, "placeWeight", placeWeight);
         parkourPlaceWeight = readWeight(props, "parkourPlaceWeight", parkourPlaceWeight);
+        heuristicWeight = readClampedDouble(props, "heuristicWeight", heuristicWeight,
+                MIN_HEURISTIC_WEIGHT, MAX_HEURISTIC_WEIGHT);
+        breakBlockAdditionalPenalty = readClampedDouble(props, "breakBlockAdditionalPenalty",
+                breakBlockAdditionalPenalty, MIN_BREAK_PENALTY, MAX_BREAK_PENALTY);
+        jumpPenalty = readClampedDouble(props, "jumpPenalty", jumpPenalty,
+                MIN_JUMP_PENALTY, MAX_JUMP_PENALTY);
+        waterTransitionPenalty = readClampedDouble(props, "waterTransitionPenalty",
+                waterTransitionPenalty, MIN_WATER_TRANSITION_PENALTY, MAX_WATER_TRANSITION_PENALTY);
+        corridorPruning = readBool(props, "corridorPruning", corridorPruning);
         allowWaterBucketFall = readBool(props, "allowWaterBucketFall", allowWaterBucketFall);
         allowPlaceInFluidsSource = readBool(props, "allowPlaceInFluidsSource", allowPlaceInFluidsSource);
         allowPlaceInFluidsFlow = readBool(props, "allowPlaceInFluidsFlow", allowPlaceInFluidsFlow);
@@ -187,6 +260,8 @@ public final class PathingConfig {
         followRadius = readDouble(props, "followRadius", followRadius);
         followReplanCooldownTicks = readInt(props, "followReplanCooldownTicks", followReplanCooldownTicks);
         stuckTicks = readInt(props, "stuckTicks", stuckTicks);
+        smoothYawAccelMax = readAccel(props, "smoothYawAccelMax", smoothYawAccelMax);
+        smoothPitchAccelMax = readAccel(props, "smoothPitchAccelMax", smoothPitchAccelMax);
 
         // 旧版本（无 configVersion）里 allowParkourAscend 只是“预留未启用”的占位；升级后默认启用。
         if (props.getProperty("configVersion") == null) {
@@ -201,18 +276,19 @@ public final class PathingConfig {
             parkourPlaceWeight = 0;
         }
 
-        LOGGER.info("[AutoBridge Special] pathing config loaded: hud={} diagonal={} place={} break={} door={} down={} parkour={} ascend={} climb={} swim={} async={} sprint={} fall={} nodes={} budgetMs={} followRadius={} replan={}tick stuck={}tick weights(parkour={},place={},parkourPlace={})",
+        LOGGER.info("[AutoBridge Special] pathing config loaded: hud={} diagonal={} place={} break={} door={} down={} parkour={} ascend={} climb={} swim={} async={} sprint={} fall={} nodes={} budgetMs={} followRadius={} replan={}tick stuck={}tick weights(parkour={},place={},parkourPlace={}) aStar(weight={},breakPenalty={},jumpPenalty={},waterTransition={},corridor={})",
                 showHud, allowDiagonal, allowPlace, allowBreak, allowOpenDoors, allowDownward, allowParkour,
                 allowParkourAscend, allowClimb, allowSwimming, useAsyncSearch, allowSprint,
                 maxFallHeight, maxSearchNodes, searchBudgetMs, followRadius, followReplanCooldownTicks, stuckTicks,
-                parkourWeight, placeWeight, parkourPlaceWeight);
+                parkourWeight, placeWeight, parkourPlaceWeight,
+                heuristicWeight, breakBlockAdditionalPenalty, jumpPenalty, waterTransitionPenalty, corridorPruning);
 
         save();
     }
 
     public static void save() {
         Properties props = new Properties();
-        props.setProperty("configVersion", "4");
+        props.setProperty("configVersion", "7");
         props.setProperty("showHud", String.valueOf(showHud));
         props.setProperty("showMinimap", String.valueOf(showMinimap));
         props.setProperty("minimapBiomeMode", String.valueOf(minimapBiomeMode));
@@ -235,6 +311,11 @@ public final class PathingConfig {
         props.setProperty("parkourWeight", String.valueOf(parkourWeight));
         props.setProperty("placeWeight", String.valueOf(placeWeight));
         props.setProperty("parkourPlaceWeight", String.valueOf(parkourPlaceWeight));
+        props.setProperty("heuristicWeight", String.valueOf(heuristicWeight));
+        props.setProperty("breakBlockAdditionalPenalty", String.valueOf(breakBlockAdditionalPenalty));
+        props.setProperty("jumpPenalty", String.valueOf(jumpPenalty));
+        props.setProperty("waterTransitionPenalty", String.valueOf(waterTransitionPenalty));
+        props.setProperty("corridorPruning", String.valueOf(corridorPruning));
         props.setProperty("allowWaterBucketFall", String.valueOf(allowWaterBucketFall));
         props.setProperty("allowPlaceInFluidsSource", String.valueOf(allowPlaceInFluidsSource));
         props.setProperty("allowPlaceInFluidsFlow", String.valueOf(allowPlaceInFluidsFlow));
@@ -248,6 +329,8 @@ public final class PathingConfig {
         props.setProperty("followRadius", String.valueOf(followRadius));
         props.setProperty("followReplanCooldownTicks", String.valueOf(followReplanCooldownTicks));
         props.setProperty("stuckTicks", String.valueOf(stuckTicks));
+        props.setProperty("smoothYawAccelMax", String.valueOf(smoothYawAccelMax));
+        props.setProperty("smoothPitchAccelMax", String.valueOf(smoothPitchAccelMax));
         try (OutputStream out = Files.newOutputStream(configPath())) {
             props.store(out, "AutoBridge Special - pathing settings");
         } catch (IOException e) {
@@ -314,5 +397,30 @@ public final class PathingConfig {
             LOGGER.warn("[AutoBridge Special] bad {} in pathing config, keeping {}", key, fallback);
             return fallback;
         }
+    }
+
+    private static double readClampedDouble(Properties props, String key, double fallback,
+                                            double min, double max) {
+        double value = readDouble(props, key, fallback);
+        if (!Double.isFinite(value)) {
+            value = fallback;
+        }
+        return Math.max(min, Math.min(max, value));
+    }
+
+    /**
+     * 读取瞄准加速度上限并夹到安全区间。
+     *
+     * <p>必须夹紧：加速度 &lt;= 0 会让平滑器永远转不动（{@code v_max = sqrt(2·a·|err|)} 恒为 0），
+     * 表现为"寻路完全不转向"。上限 100000 是给极端调试留的余量，正常手感在数千量级。
+     */
+    private static double readAccel(Properties props, String key, double fallback) {
+        double value = readDouble(props, key, fallback);
+        if (!Double.isFinite(value) || value < MIN_SMOOTH_ACCEL || value > MAX_SMOOTH_ACCEL) {
+            LOGGER.warn("[AutoBridge Special] {} out of range ({}), clamped to [{}, {}]",
+                    key, value, MIN_SMOOTH_ACCEL, MAX_SMOOTH_ACCEL);
+            return Math.max(MIN_SMOOTH_ACCEL, Math.min(MAX_SMOOTH_ACCEL, value));
+        }
+        return value;
     }
 }
