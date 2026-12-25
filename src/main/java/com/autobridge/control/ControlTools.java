@@ -3,9 +3,14 @@ package com.autobridge.control;
 import com.autobridge.core.FreeCamera;
 import com.autobridge.core.SmoothAim;
 import com.autobridge.core.VanillaInteraction;
+import com.autobridge.creative.CreativeSupplyMode;
+import com.autobridge.build.BuildBlueprint;
+import com.autobridge.build.BuildConfig;
+import com.autobridge.build.BuildController;
+import com.autobridge.build.BuildManager;
 import com.autobridge.food.AutoEat;
 import com.autobridge.food.EatConfig;
-import com.autobridge.map.ConfluxMapIntegration;
+import com.autobridge.map.AbridgeMapIntegration;
 import com.autobridge.core.OwnScreen;
 import com.autobridge.mining.MineConfig;
 import com.autobridge.mining.MineController;
@@ -15,6 +20,7 @@ import com.autobridge.supply.CraftingRecipeIndex;
 import com.autobridge.supply.SupplyConfig;
 import com.autobridge.path.view.ClientPathWorldView;
 import com.autobridge.path.PathController;
+import com.autobridge.config.PathingConfig;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -25,12 +31,14 @@ import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.client.util.ScreenshotRecorder;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
+import net.minecraft.world.World;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -39,6 +47,7 @@ import java.util.List;
 import com.autobridge.path.model.Goal;
 import com.autobridge.path.model.GoalBlock;
 import com.autobridge.path.model.GoalNear;
+import com.autobridge.path.model.GoalSurfaceXZ;
 import com.autobridge.api.Services;
 import com.autobridge.api.ScreenOpener;
 /** MCP/HTTP 控制工具的实现（全部在客户端主线程执行）。 */
@@ -60,6 +69,7 @@ public final class ControlTools {
                  "stop_navigation", "start_mining", "stop_mining", "mining_status", "send_chat", "stop_all",
                  "start_supply", "stop_supply", "supply_status", "supply_add_chest", "supply_add_item",
                  "eat_status", "set_eat",
+                 "list_blueprints", "start_build", "stop_build", "pause_build", "resume_build", "build_status",
                  "open_panel", "close_panel", "screenshot", "ui_click",
                  "ui_scroll", "ui_drag", "minimap_action" -> true;
             default -> false;
@@ -75,11 +85,13 @@ public final class ControlTools {
 
         boolean readOnly = switch (name) {
             case "get_state", "get_inventory", "get_nearby_entities", "find_standable", "navigation_status",
-                 "mining_status", "supply_status", "eat_status", "screenshot" -> true;
+                 "mining_status", "supply_status", "eat_status", "list_blueprints", "build_status",
+                 "screenshot" -> true;
             default -> false;
         };
         boolean stopTool = name.equals("stop_movement") || name.equals("stop_navigation") || name.equals("stop_mining")
-                || name.equals("stop_supply") || name.equals("stop_all") || name.equals("close_panel");
+                || name.equals("stop_supply") || name.equals("stop_build") || name.equals("stop_all")
+                || name.equals("close_panel");
         if (!readOnly && !stopTool) {
             if (ControlBridge.isPaused()) {
                 throw new ToolException("AI 控制已暂停（在游戏内按 K 恢复）");
@@ -126,6 +138,12 @@ public final class ControlTools {
             case "supply_status" -> supplyJson(player);
             case "supply_add_chest" -> supplyAddChest(world, args);
             case "supply_add_item" -> supplyAddItem(args);
+            case "list_blueprints" -> listBlueprints();
+            case "start_build" -> startBuild(client, player, args);
+            case "stop_build" -> stopBuild(player);
+            case "pause_build" -> pauseBuild(player);
+            case "resume_build" -> resumeBuild(player);
+            case "build_status" -> buildJson(player);
             case "eat_status" -> eatJson(player);
             case "set_eat" -> setEat(args);
             case "send_chat" -> sendChat(player, args);
@@ -187,8 +205,9 @@ public final class ControlTools {
         out.add("navigation", navigationJson());
         out.add("mining", miningJson());
         out.add("supply", supplyJson(player));
+        out.add("build", buildJson(player));
         out.add("auto_eat", eatJson(player));
-        out.add("minimap", ConfluxMapIntegration.statsJson());
+        out.add("minimap", AbridgeMapIntegration.statsJson());
         out.add("direct_movement", movementJson());
         out.add("auto_bridge", autoBridgeJson());
         out.add("free_camera", freeCameraJson());
@@ -345,6 +364,7 @@ public final class ControlTools {
         int hintY = hasY ? MathHelper.floor(requireDouble(args, "y")) : player.getBlockY();
         BlockPos goal;
         boolean exact = hasY;
+        boolean surface = false;
         if (hasY) {
             int bottom = world.getBottomY();
             int top = bottom + world.getHeight() - 1;
@@ -352,6 +372,10 @@ public final class ControlTools {
                 throw new ToolException("目标高度超出世界范围：" + hintY);
             }
             goal = new BlockPos(bx, hintY, bz);
+        } else if (PathingConfig.surfaceNavigation && world.getRegistryKey() == World.OVERWORLD) {
+            // 未指定 Y 的导航默认走地表模式（与地图“寻路到地表”一致）
+            goal = new BlockPos(bx, hintY, bz);
+            surface = true;
         } else {
             goal = findNearestStandable(world, bx, bz, hintY);
             if (goal == null) {
@@ -362,11 +386,16 @@ public final class ControlTools {
         if (FreeCamera.isActive()) {
             FreeCamera.exit(client);
         }
-        if (!Services.pathing().startGoto(goal)) {
+        if (surface) {
+            if (!Services.pathing().startSurfaceGoto(bx, bz, GoalSurfaceXZ.UNKNOWN_Y)) {
+                throw new ToolException(Services.pathing().getStatusText());
+            }
+        } else if (!Services.pathing().startGoto(goal)) {
             throw new ToolException(Services.pathing().getStatusText());
         }
         JsonObject out = navigationJson();
         out.addProperty("exact", exact);
+        out.addProperty("surface", surface);
         out.addProperty("adjusted", false);
         return out;
     }
@@ -448,11 +477,11 @@ public final class ControlTools {
             FreeCamera.exit(client);
         }
         int page = optionalInt(args, "page", 0);
-        if (page < 0 || page > 7) {
+        if (page < 0 || page > 9) {
             page = 0;
         }
         if (page == 5) {
-            if (!ConfluxMapIntegration.openMap()) {
+            if (!AbridgeMapIntegration.openMap()) {
                 throw new ToolException("地图入口已关闭或无法打开（可在 AutoBridge 设置中启用地图入口）");
             }
             JsonObject out = new JsonObject();
@@ -549,16 +578,338 @@ public final class ControlTools {
         client.currentScreen.mouseReleased(x2 * sw, y2 * sh, 0);
         JsonObject out = new JsonObject();
         out.addProperty("dragged", true);
-        out.add("minimap", ConfluxMapIntegration.statsJson());
+        out.add("minimap", AbridgeMapIntegration.statsJson());
         return out;
     }
 
     private static JsonObject minimapAction(MinecraftClient client, JsonObject args) throws ToolException {
         int id = optionalInt(args, "button", 0);
-        ConfluxMapIntegration.handleMapAction(id);
+        AbridgeMapIntegration.handleMapAction(id);
         JsonObject out = new JsonObject();
         out.addProperty("button", id);
-        out.add("minimap", ConfluxMapIntegration.statsJson());
+        out.add("minimap", AbridgeMapIntegration.statsJson());
+        return out;
+    }
+
+    // ---------------------------------------------------------------- blueprint build tools
+
+    private static JsonObject listBlueprints() {
+        JsonObject out = new JsonObject();
+        out.addProperty("available", BuildManager.litematicaAvailable());
+        out.addProperty("selected_index", BuildManager.selectedIndex());
+        BuildConfig.load();
+        out.addProperty("selected_id", BuildConfig.selectedPlacementId == null ? "" : BuildConfig.selectedPlacementId);
+        out.addProperty("selected_name", BuildManager.selectedName());
+        JsonArray arr = new JsonArray();
+        for (BuildBlueprint.PlacementInfo info : BuildManager.freshPlacements()) {
+            JsonObject p = new JsonObject();
+            p.addProperty("index", info.index());
+            p.addProperty("id", info.id());
+            p.addProperty("name", info.name());
+            p.addProperty("schematic_name", info.schematicName());
+            p.addProperty("origin_x", info.origin().getX());
+            p.addProperty("origin_y", info.origin().getY());
+            p.addProperty("origin_z", info.origin().getZ());
+            p.addProperty("enabled", info.enabled());
+            p.addProperty("rendering", info.renderingEnabled());
+            p.addProperty("regions", info.regions());
+            p.addProperty("total_blocks_hint", info.totalBlocksHint());
+            arr.add(p);
+        }
+        out.add("placements", arr);
+        out.addProperty("scan_error", BuildManager.scanError());
+        return out;
+    }
+
+    private static JsonObject startBuild(MinecraftClient client, ClientPlayerEntity player, JsonObject args)
+            throws ToolException {
+        if (!BuildManager.litematicaAvailable()) {
+            throw new ToolException("未检测到投影模组（Litematica + MaLiLib）");
+        }
+        BuildConfig.load();
+        boolean configChanged = false;
+        if (args.has("auto_supply")) {
+            BuildConfig.autoSupply = optionalBool(args, "auto_supply", BuildConfig.autoSupply);
+            configChanged = true;
+        }
+        if (args.has("allow_break")) {
+            BuildConfig.allowBreak = optionalBool(args, "allow_break", BuildConfig.allowBreak);
+            configChanged = true;
+        }
+        if (args.has("ignore_state")) {
+            BuildConfig.ignoreState = optionalBool(args, "ignore_state", BuildConfig.ignoreState);
+            configChanged = true;
+        }
+        if (args.has("build_in_layers")) {
+            BuildConfig.buildInLayers = optionalBool(args, "build_in_layers", BuildConfig.buildInLayers);
+            configChanged = true;
+        }
+        if (args.has("auto_mine")) {
+            BuildConfig.autoMine = optionalBool(args, "auto_mine", BuildConfig.autoMine);
+            configChanged = true;
+        }
+        if (args.has("creative_supply_mode") || args.has("creative_supply")) {
+            String raw = args.has("creative_supply_mode")
+                    ? requireString(args, "creative_supply_mode")
+                    : requireString(args, "creative_supply");
+            CreativeSupplyMode parsed = CreativeSupplyMode.parse(raw, null);
+            if (parsed == null) {
+                throw new ToolException("creative_supply_mode 只能是 off / inventory / chest");
+            }
+            BuildConfig.creativeSupplyMode = parsed;
+            configChanged = true;
+        }
+        if (args.has("build_repeat")) {
+            int[] v = parseRepeatArg(args.get("build_repeat"));
+            BuildConfig.buildRepeat = BuildConfig.formatRepeat(v[0], v[1], v[2]);
+            configChanged = true;
+        }
+        if (args.has("build_repeat_x") || args.has("build_repeat_y") || args.has("build_repeat_z")) {
+            int[] v = BuildConfig.repeatVector();
+            if (args.has("build_repeat_x")) {
+                v[0] = optionalInt(args, "build_repeat_x", v[0]);
+            }
+            if (args.has("build_repeat_y")) {
+                v[1] = optionalInt(args, "build_repeat_y", v[1]);
+            }
+            if (args.has("build_repeat_z")) {
+                v[2] = optionalInt(args, "build_repeat_z", v[2]);
+            }
+            BuildConfig.buildRepeat = BuildConfig.formatRepeat(v[0], v[1], v[2]);
+            configChanged = true;
+        }
+        if (args.has("build_repeat_count")) {
+            int value = requireInt(args, "build_repeat_count");
+            if (value < -1) {
+                throw new ToolException("build_repeat_count 必须 >= -1（-1 表示无限）");
+            }
+            BuildConfig.buildRepeatCount = value;
+            configChanged = true;
+        }
+        if (args.has("build_repeat_sneaky")) {
+            BuildConfig.buildRepeatSneaky = optionalBool(args, "build_repeat_sneaky", BuildConfig.buildRepeatSneaky);
+            configChanged = true;
+        }
+        if (args.has("map_art_mode")) {
+            BuildConfig.mapArtMode = optionalBool(args, "map_art_mode", BuildConfig.mapArtMode);
+            configChanged = true;
+        }
+        if (args.has("build_only_selection")) {
+            BuildConfig.buildOnlySelection = optionalBool(args, "build_only_selection", BuildConfig.buildOnlySelection);
+            configChanged = true;
+        }
+        if (args.has("layer_order")) {
+            BuildConfig.layerOrder = optionalBool(args, "layer_order", BuildConfig.layerOrder);
+            configChanged = true;
+        }
+        if (args.has("layer_height")) {
+            int value = requireInt(args, "layer_height");
+            if (value < 1) {
+                throw new ToolException("layer_height 必须 >= 1");
+            }
+            BuildConfig.layerHeight = value;
+            configChanged = true;
+        }
+        if (args.has("start_at_layer")) {
+            int value = requireInt(args, "start_at_layer");
+            if (value < 0) {
+                throw new ToolException("start_at_layer 必须 >= 0");
+            }
+            BuildConfig.startAtLayer = value;
+            configChanged = true;
+        }
+        if (args.has("skip_failed_layers")) {
+            BuildConfig.skipFailedLayers = optionalBool(args, "skip_failed_layers", BuildConfig.skipFailedLayers);
+            configChanged = true;
+        }
+        if (args.has("build_ignore_direction")) {
+            BuildConfig.buildIgnoreDirection = optionalBool(args, "build_ignore_direction", BuildConfig.buildIgnoreDirection);
+            configChanged = true;
+        }
+        if (args.has("build_ignore_existing")) {
+            BuildConfig.buildIgnoreExisting = optionalBool(args, "build_ignore_existing", BuildConfig.buildIgnoreExisting);
+            configChanged = true;
+        }
+        if (args.has("build_ignore_properties")) {
+            BuildConfig.buildIgnoreProperties = optionalCsvArg(args, "build_ignore_properties");
+            configChanged = true;
+        }
+        if (args.has("ok_if_water")) {
+            BuildConfig.okIfWater = optionalBool(args, "ok_if_water", BuildConfig.okIfWater);
+            configChanged = true;
+        }
+        if (args.has("build_skip_blocks")) {
+            BuildConfig.buildSkipBlocks = optionalCsvArg(args, "build_skip_blocks");
+            configChanged = true;
+        }
+        if (configChanged) {
+            BuildConfig.save();
+        }
+        if (args.has("index")) {
+            int index = requireInt(args, "index");
+            if (!BuildManager.selectIndex(index, client)) {
+                throw new ToolException(BuildManager.scanError().isEmpty() ? "无法选择投影" : BuildManager.scanError());
+            }
+        } else if (args.has("name") || args.has("id")) {
+            String key = args.has("name") ? requireString(args, "name") : requireString(args, "id");
+            if (!BuildManager.selectByNameOrId(key, client)) {
+                throw new ToolException(BuildManager.scanError().isEmpty() ? "找不到投影" : BuildManager.scanError());
+            }
+        }
+        AiControl.clearIntent(client);
+        if (client.currentScreen instanceof OwnScreen) {
+            client.setScreen(null);
+        }
+        String error = BuildManager.startSelectedBuild(client);
+        if (error != null) {
+            throw new ToolException(error);
+        }
+        return buildJson(player);
+    }
+
+    private static JsonObject stopBuild(ClientPlayerEntity player) {
+        BuildManager.cancelAutoResume();
+        if (PathController.INSTANCE.isBuilding() || PathController.INSTANCE.isMining()) {
+            Services.pathing().stop("AI 停止建筑施工");
+        }
+        return buildJson(player);
+    }
+
+    private static JsonObject pauseBuild(ClientPlayerEntity player) {
+        PathController pathing = PathController.INSTANCE;
+        if (pathing.isBuilding() && pathing.buildController().isActive()) {
+            pathing.setPaused(true);
+        }
+        return buildJson(player);
+    }
+
+    private static JsonObject resumeBuild(ClientPlayerEntity player) {
+        PathController pathing = PathController.INSTANCE;
+        if (pathing.isBuilding() && pathing.buildController().isActive()) {
+            pathing.setPaused(false);
+        }
+        return buildJson(player);
+    }
+
+    private static JsonObject buildJson(ClientPlayerEntity player) {
+        PathController pathing = PathController.INSTANCE;
+        BuildController controller = pathing.buildController();
+        BuildController.Progress progress = controller.progress();
+        JsonObject out = new JsonObject();
+        out.addProperty("available", BuildManager.litematicaAvailable());
+        out.addProperty("running", pathing.isBuilding());
+        out.addProperty("selected_index", BuildManager.selectedIndex());
+        out.addProperty("selected_name", BuildManager.selectedName());
+        out.addProperty("scan_error", BuildManager.scanError());
+        out.addProperty("last_supply", BuildManager.lastSupplySummary());
+        out.addProperty("last_missing", BuildManager.lastMissingSummary());
+        out.addProperty("state", progress.state().name());
+        out.addProperty("blueprint", progress.blueprintName());
+        out.addProperty("total", progress.total());
+        out.addProperty("processed", progress.cursor());
+        out.addProperty("placed", progress.placed());
+        out.addProperty("broken", progress.broken());
+        out.addProperty("already_ok", progress.alreadyOk());
+        out.addProperty("skipped", progress.skipped());
+        out.addProperty("remaining", progress.remaining());
+        out.addProperty("status", progress.note());
+        out.addProperty("paused", progress.paused());
+        out.addProperty("supplying", progress.supplying());
+        out.addProperty("creative_stocking", progress.creativeStocking());
+        out.addProperty("creative_supply_mode", (BuildConfig.creativeSupplyMode == null
+                ? CreativeSupplyMode.OFF : BuildConfig.creativeSupplyMode).configKey());
+        out.addProperty("supply_status", progress.supplyStatus());
+        out.addProperty("auto_mining", BuildManager.isAutoMining());
+        out.addProperty("auto_mine_placement", BuildManager.autoMinePlacementId());
+        out.addProperty("build_in_layers", BuildConfig.buildInLayers);
+        out.addProperty("build_serial", controller.buildSerial());
+        out.addProperty("finished_serial", controller.finishedSerial());
+        out.addProperty("finished", controller.finished(controller.buildSerial()));
+        out.addProperty("build_repeat", BuildConfig.normalizeRepeat(BuildConfig.buildRepeat));
+        out.addProperty("build_repeat_count", BuildConfig.buildRepeatCount);
+        out.addProperty("build_repeat_sneaky", BuildConfig.buildRepeatSneaky);
+        out.addProperty("map_art_mode", BuildConfig.mapArtMode);
+        out.addProperty("build_only_selection", BuildConfig.buildOnlySelection);
+        out.addProperty("layer_order", BuildConfig.layerOrder);
+        out.addProperty("layer_height", BuildConfig.layerHeight);
+        out.addProperty("start_at_layer", BuildConfig.startAtLayer);
+        out.addProperty("skip_failed_layers", BuildConfig.skipFailedLayers);
+        out.addProperty("build_ignore_direction", BuildConfig.buildIgnoreDirection);
+        out.addProperty("build_ignore_existing", BuildConfig.buildIgnoreExisting);
+        out.addProperty("build_ignore_properties", BuildConfig.buildIgnoreProperties == null ? "" : BuildConfig.buildIgnoreProperties);
+        out.addProperty("ok_if_water", BuildConfig.okIfWater);
+        out.addProperty("build_skip_blocks", BuildConfig.buildSkipBlocks == null ? "" : BuildConfig.buildSkipBlocks);
+        out.addProperty("selection_boxes", BuildManager.selectionBoxCount());
+
+        JsonObject repeatJson = new JsonObject();
+        int[] repeatVec = BuildConfig.repeatVector();
+        repeatJson.addProperty("vector", BuildConfig.normalizeRepeat(BuildConfig.buildRepeat));
+        repeatJson.addProperty("dx", repeatVec[0]);
+        repeatJson.addProperty("dy", repeatVec[1]);
+        repeatJson.addProperty("dz", repeatVec[2]);
+        repeatJson.addProperty("completed_passes", controller.numRepeats());
+        repeatJson.addProperty("max_passes", controller.repeatLimit());
+        repeatJson.addProperty("offset_x", controller.repeatOffsetX());
+        repeatJson.addProperty("offset_y", controller.repeatOffsetY());
+        repeatJson.addProperty("offset_z", controller.repeatOffsetZ());
+        repeatJson.addProperty("sneaky", BuildConfig.buildRepeatSneaky);
+        out.add("repeat", repeatJson);
+
+        JsonObject layerJson = new JsonObject();
+        layerJson.addProperty("layered", BuildConfig.buildInLayers);
+        layerJson.addProperty("order", BuildConfig.layerOrder ? "top_down" : "bottom_up");
+        layerJson.addProperty("height", controller.activeLayerHeight());
+        layerJson.addProperty("start_at", BuildConfig.startAtLayer);
+        layerJson.addProperty("layer_count", controller.layerCount());
+        layerJson.addProperty("has_current", controller.hasCurrentLayer());
+        layerJson.addProperty("current_index", controller.currentLayerIndex());
+        if (controller.hasCurrentLayer()) {
+            layerJson.addProperty("current_base_y", controller.currentLayerBase());
+            layerJson.addProperty("current_min_y", controller.currentLayerMinY());
+            layerJson.addProperty("current_max_y", controller.currentLayerMaxYPublic());
+        }
+        out.add("layer", layerJson);
+
+        if (progress.target() != null) {
+            BlockPos t = progress.target();
+            JsonObject target = new JsonObject();
+            target.addProperty("x", t.getX());
+            target.addProperty("y", t.getY());
+            target.addProperty("z", t.getZ());
+            out.add("target", target);
+        }
+        JsonObject missing = new JsonObject();
+        for (java.util.Map.Entry<Item, Integer> entry : progress.missingItems().entrySet()) {
+            if (entry.getKey() != null) {
+                missing.addProperty(Registries.ITEM.getId(entry.getKey()).toString(), entry.getValue());
+            }
+        }
+        out.add("missing_items", missing);
+        JsonObject missingAtPause = new JsonObject();
+        for (java.util.Map.Entry<Item, Integer> entry : progress.missingAtPause().entrySet()) {
+            if (entry.getKey() != null) {
+                missingAtPause.addProperty(Registries.ITEM.getId(entry.getKey()).toString(), entry.getValue());
+            }
+        }
+        out.add("missing_at_pause", missingAtPause);
+        BuildBlueprint.Snapshot snapshot = BuildManager.snapshot();
+        if (snapshot != null) {
+            BuildBlueprint.MaterialSummary summary = BuildBlueprint.summarize(snapshot, player);
+            out.addProperty("blueprint_blocks", snapshot.totalTargetBlocks());
+            out.addProperty("required_items", summary.totalItems());
+            out.addProperty("missing_items_total", summary.missingItems());
+            out.addProperty("missing_kinds", summary.missingKinds());
+            JsonArray materials = new JsonArray();
+            for (BuildBlueprint.MaterialLine line : summary.lines()) {
+                JsonObject m = new JsonObject();
+                m.addProperty("item", Registries.ITEM.getId(line.item()).toString());
+                m.addProperty("required", line.required());
+                m.addProperty("have", line.have());
+                m.addProperty("missing", line.missing());
+                materials.add(m);
+            }
+            out.add("materials", materials);
+        }
         return out;
     }
 
@@ -582,6 +933,7 @@ public final class ControlTools {
 
     private static JsonObject stopAll(MinecraftClient client) {
         AiControl.clearIntent(client);
+        BuildManager.cancelAutoResume();
         Services.pathing().stop("AI 停止全部");
         Services.bridging().stopFromControl("AI 停止全部");
         if (FreeCamera.isActive()) {
@@ -617,6 +969,15 @@ public final class ControlTools {
             g.addProperty("y", gn.getY());
             g.addProperty("z", gn.getZ());
             nav.add("goal", g);
+        } else if (goal instanceof GoalSurfaceXZ surface) {
+            JsonObject g = new JsonObject();
+            g.addProperty("x", surface.getX());
+            if (surface.hasPreferredY()) {
+                g.addProperty("y", surface.getPreferredY());
+            }
+            g.addProperty("z", surface.getZ());
+            g.addProperty("surface", true);
+            nav.add("goal", g);
         }
         List<BlockPos> path = c.getCurrentPath();
         nav.addProperty("path_points", path == null ? 0 : path.size());
@@ -633,6 +994,10 @@ public final class ControlTools {
         out.addProperty("task", c.getTaskLabel());
         out.addProperty("status", c.getStatusText());
         out.addProperty("mode", MineConfig.mode.id());
+        out.addProperty("search_weight", MineConfig.miningSearchWeight);
+        out.addProperty("break_block_penalty", MineConfig.breakBlockAdditionalPenalty);
+        out.addProperty("allow_sprint", MineConfig.allowSprint);
+        out.addProperty("allow_swim_sprint", MineConfig.allowSwimSprint);
         JsonArray ores = new JsonArray();
         for (MineOre ore : MineConfig.selectedOres) {
             ores.add(ore.id());
@@ -954,6 +1319,68 @@ public final class ControlTools {
             throw new ToolException("缺少字符串参数：" + key);
         }
         return args.get(key).getAsString();
+    }
+
+    /** 接受字符串 "a,b,c"、JSON 数组 [x,y,z] 或 {x,y,z} 对象作为 repeat 向量。 */
+    private static int[] parseRepeatArg(JsonElement el) throws ToolException {
+        if (el == null || el.isJsonNull()) {
+            throw new ToolException("build_repeat 不能为空");
+        }
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            int[] parsed = BuildConfig.parseRepeat(el.getAsString());
+            if (parsed == null) {
+                throw new ToolException("build_repeat 格式应为 \"dx,dy,dz\"");
+            }
+            return parsed;
+        }
+        if (el.isJsonArray() && el.getAsJsonArray().size() == 3) {
+            JsonArray arr = el.getAsJsonArray();
+            int[] out = new int[3];
+            for (int i = 0; i < 3; i++) {
+                JsonElement item = arr.get(i);
+                if (item == null || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isNumber()) {
+                    throw new ToolException("build_repeat 数组元素必须是数字");
+                }
+                out[i] = (int) Math.round(item.getAsDouble());
+            }
+            return out;
+        }
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            if (obj.has("x") && obj.has("y") && obj.has("z")) {
+                return new int[]{
+                        optionalInt(obj, "x", 0),
+                        optionalInt(obj, "y", 0),
+                        optionalInt(obj, "z", 0)
+                };
+            }
+        }
+        throw new ToolException("build_repeat 应为 \"dx,dy,dz\"、[dx,dy,dz] 或 {x,y,z}");
+    }
+
+    /** 接受字符串 "a,b"（保持原文本）或字符串数组 ["a","b"]，统一存为 CSV。 */
+    private static String optionalCsvArg(JsonObject args, String key) throws ToolException {
+        JsonElement el = args.get(key);
+        if (el == null || el.isJsonNull()) {
+            return "";
+        }
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            return el.getAsString().trim();
+        }
+        if (el.isJsonArray()) {
+            List<String> parts = new ArrayList<>();
+            for (JsonElement item : el.getAsJsonArray()) {
+                if (item == null || !item.isJsonPrimitive()) {
+                    throw new ToolException("参数 " + key + " 的数组元素必须是字符串");
+                }
+                String s = item.getAsString().trim();
+                if (!s.isEmpty()) {
+                    parts.add(s);
+                }
+            }
+            return String.join(",", parts);
+        }
+        throw new ToolException("参数 " + key + " 必须是字符串或字符串数组");
     }
 
     private static double clamp(double value, double min, double max) {

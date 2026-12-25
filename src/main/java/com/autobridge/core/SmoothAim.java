@@ -149,6 +149,25 @@ public final class SmoothAim {
     private static double targetYawVel;
     private static double targetPitchVel;
 
+    /**
+     * 服务端当前认为的玩家朝向：即上一次 {@code sendMovementPackets()} 发送给服务端的
+     * {@code lastYaw/lastPitch}。
+     *
+     * <p>放置/使用方块时，{@code PlayerInteractBlockC2SPacket} 只携带 hand 和命中点，服务端
+     * 决定楼梯/门/木桶等朝向时读取的是服务端玩家实体自己的 yaw/pitch（来自移动包）。而
+     * {@link #update()} 会在渲染帧里连续改写玩家朝向，客户端 tick 开头（START_CLIENT_TICK）
+     * 就发交互包，早于本 tick 末尾的 {@code sendMovementPackets()}。因此服务端看到的朝向
+     * 至少落后一个 tick；如果渲染帧里已经转到目标角，客户端预测正确但服务端仍用旧朝向，
+     * 就会放出旋转了 90°/180° 的楼梯、门、木桶等。
+     *
+     * <p>这里记录最近一次真正发给服务端的朝向，{@link #isAimed(float)} 额外要求客户端
+     * 当前朝向与之完全一致，保证“准星预测通过”时服务端也会用同一个朝向计算方块状态。
+     */
+    private static boolean hasServerRotation;
+    private static int serverRotationEntityId = Integer.MIN_VALUE;
+    private static float serverRotationYaw;
+    private static float serverRotationPitch;
+
     private SmoothAim() {
     }
 
@@ -307,18 +326,42 @@ public final class SmoothAim {
         return active;
     }
 
-    /** 当前平滑后的实际朝向是否已经对准目标（yaw、pitch 误差均不超过 toleranceDeg）。 */
+    /** 由 ClientPlayerEntityMixin 在 sendMovementPackets 返回后调用，记录服务端已知朝向。 */
+    public static void onMovementPacketsSent(int entityId, float sentYaw, float sentPitch) {
+        serverRotationEntityId = entityId;
+        serverRotationYaw = sentYaw;
+        serverRotationPitch = sentPitch;
+        hasServerRotation = true;
+    }
+
+    /**
+     * 客户端当前朝向是否已经确实同步到服务端（最近一次移动包携带的朝向与当前玩家朝向一致）。
+     * 交互包与移动包走同一连接，顺序有保证，因此只要移动包已经带着当前朝向发出，
+     * 随后的右键放置包在服务端也会读到同一朝向。
+     */
+    public static boolean isRotationSyncedToServer(ClientPlayerEntity player) {
+        if (player == null || !hasServerRotation || player.getId() != serverRotationEntityId) {
+            return false;
+        }
+        return Math.abs(MathHelper.wrapDegrees(player.getYaw() - serverRotationYaw)) <= 1.0E-3F
+                && Math.abs(player.getPitch() - serverRotationPitch) <= 1.0E-3F;
+    }
+
+    /** 当前平滑后的实际朝向是否已经对准目标（yaw、pitch 误差均不超过 toleranceDeg），且已同步到服务端。 */
     public static boolean isAimed(float toleranceDeg) {
-        if (!active || currentPlayer() == null) {
+        ClientPlayerEntity player = currentPlayer();
+        if (!active || player == null) {
             return true;
         }
-        if (yawSmooth && Math.abs(MathHelper.wrapDegrees(targetYaw - yaw)) > toleranceDeg) {
+        if (yawSmooth && Math.abs(MathHelper.wrapDegrees(targetYaw - player.getYaw())) > toleranceDeg) {
             return false;
         }
-        if (pitchSmooth && Math.abs(targetPitch - pitch) > toleranceDeg) {
+        if (pitchSmooth && Math.abs(targetPitch - player.getPitch()) > toleranceDeg) {
             return false;
         }
-        return true;
+        // 服务端放置状态取决于服务端实体朝向（上一 tick 的移动包）；未同步完成前不能点击，
+        // 否则会出现“客户端预测朝向正确、服务端按旧朝向放反”的楼梯/门/木桶。
+        return isRotationSyncedToServer(player);
     }
 
     /** 每个渲染帧 + 客户端 tick 调用；用真实经过时间推进弹簧，输出写到玩家实体。 */

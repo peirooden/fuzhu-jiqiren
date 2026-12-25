@@ -10,7 +10,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `autobridge_mcp.py` | MCP stdio 服务器本体（22 个工具，工具名与参数 schema 见 `tools/list`） |
+| `autobridge_mcp.py` | MCP stdio 服务器本体（26 个工具，工具名与参数 schema 见 `tools/list`） |
 | `README.md` | 本文件 |
 
 ## 与模组的连接方式
@@ -77,7 +77,7 @@ python "D:\1.20.1fabric自动搭路模组\特殊版\1.21.1fabric\mcp-server\auto
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_state","arguments":{}}}
 ```
 
-预期输出：`initialize` 回显 `protocolVersion` 并返回 `serverInfo` 与 `instructions`；通知无任何输出；`ping` 返回 `{"jsonrpc":"2.0","id":2,"result":{}}`；`tools/list` 返回 22 个工具；`tools/call` 要么是 `isError:false` 的 `get_state` 结果，要么是 `isError:true` 的中文错误文本。stderr 上的 `[autobridge-mcp] ...` 日志不属于协议输出，可忽略。
+预期输出：`initialize` 回显 `protocolVersion` 并返回 `serverInfo` 与 `instructions`；通知无任何输出；`ping` 返回 `{"jsonrpc":"2.0","id":2,"result":{}}`；`tools/list` 返回 26 个工具；`tools/call` 要么是 `isError:false` 的 `get_state` 结果，要么是 `isError:true` 的中文错误文本。stderr 上的 `[autobridge-mcp] ...` 日志不属于协议输出，可忽略。
 
 也可以一次只发一条来交互调试（交互式输入每行一条 JSON，回车后立刻得到响应）：
 
@@ -148,7 +148,7 @@ python "D:\1.20.1fabric自动搭路模组\特殊版\1.21.1fabric\mcp-server\auto
 claude mcp add autobridge --scope user -- python "D:\1.20.1fabric自动搭路模组\特殊版\1.21.1fabric\mcp-server\autobridge_mcp.py"
 ```
 
-添加后用 `claude mcp list` 确认 `autobridge` 已连接，在会话里 `/mcp` 可以看到 22 个工具。
+添加后用 `claude mcp list` 确认 `autobridge` 已连接，在会话里 `/mcp` 可以看到 26 个工具。
 
 ## 工具一览
 
@@ -172,13 +172,17 @@ claude mcp add autobridge --scope user -- python "D:\1.20.1fabric自动搭路模
 | `mining_status` | 无 | 查询区域挖掘进度/当前目标/失败数 |
 | `send_chat` | `message`（≤256 字符） | 以玩家身份发聊天或命令（`/`开头） |
 | `stop_all` | 无 | 停止移动 + 寻路 + 自动搭路并退出自由视角 |
-| `open_panel` | `page`（0~5，默认 0） | 打开 AutoBridge 面板对应页；`page=5` 打开 Conflux 全屏地图 |
+| `list_blueprints` | 无 | 列出投影模组（Litematica）当前已加载的投影放置 |
+| `start_build` | `index`/`name`/`id`（可选，选择投影）；`auto_supply`/`allow_break`/`ignore_state`（可选，临时覆盖施工选项） | 开始蓝图建筑施工：材料统计、缺料自动去标记补给箱取料/合成、逐格放置与断点续建 |
+| `stop_build` | 无 | 停止建筑施工（保留世界进度，可继续） |
+| `build_status` | 无 | 查询施工阶段、进度、目标方块、材料需求与缺口、补给状态 |
+| `open_panel` | `page`（0~8，默认 0） | 打开 AutoBridge 面板对应页；`page=5` 打开 AbridgeMap 全屏地图，`8` 打开建筑施工页 |
 | `close_panel` | 无 | 关闭当前界面 |
 | `screenshot` | `name`（可选） | 截图保存到 screenshots 并返回路径 |
 | `ui_click` | `nx`、`ny`（0~1，必需）、`button`（0 左 / 1 右，默认 0） | 当前界面点击（按下后立即释放，兼容右键菜单） |
 | `ui_scroll` | `nx`、`ny`（0~1，必需）、`amount`（默认 1.0） | 当前界面滚轮（地图缩放、列表滚动） |
 | `ui_drag` | `nx1`/`ny1`/`nx2`/`ny2`（0~1，必需）、`steps`（1~60，默认 8） | 当前界面左键拖拽（地图平移、滑块） |
-| `minimap_action` | `button`（0~6，默认 0） | Conflux 地图/叠加操作：0 回中、1 显示模式、2 区块网格、3 缩放、4 雷达、5 路径叠加、6 统计叠加 |
+| `minimap_action` | `button`（0~6，默认 0） | AbridgeMap 地图/叠加操作：0 回中、1 显示模式、2 区块网格、3 缩放、4 雷达、5 路径叠加、6 统计叠加 |
 
 各工具精确的参数类型、默认值与取值范围以 `tools/list` 返回的 JSON Schema 为准。
 

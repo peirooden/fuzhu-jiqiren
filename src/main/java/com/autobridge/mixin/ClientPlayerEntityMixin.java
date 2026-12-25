@@ -7,6 +7,7 @@ import com.autobridge.core.SmoothAim;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -22,6 +23,29 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ClientPlayerEntity.class)
 public class ClientPlayerEntityMixin {
+
+    /** 原版记录“最近一次发给服务端的朝向”的字段；sendMovementPackets 只在朝向变化时更新它们。 */
+    @Shadow
+    private float lastYaw;
+
+    @Shadow
+    private float lastPitch;
+
+    /** 移动包发送结束后记录服务端已知朝向，供 SmoothAim.isAimed 做同步门控。 */
+    @Inject(method = "sendMovementPackets", at = @At("RETURN"))
+    private void autobridge$recordSentRotation(CallbackInfo ci) {
+        ClientPlayerEntity player = (ClientPlayerEntity) (Object) this;
+        SmoothAim.onMovementPacketsSent(player.getId(), this.lastYaw, this.lastPitch);
+    }
+
+    /** 骑乘时原版不调用 sendMovementPackets，而是在 tick 开头直接发 LookAndOnGround。 */
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void autobridge$recordVehicleSentRotation(CallbackInfo ci) {
+        ClientPlayerEntity player = (ClientPlayerEntity) (Object) this;
+        if (player.hasVehicle()) {
+            SmoothAim.onMovementPacketsSent(player.getId(), player.getYaw(), player.getPitch());
+        }
+    }
 
     @Inject(method = "tickNewAi", at = @At("RETURN"))
     private void autobridge$afterTickNewAi(CallbackInfo ci) {

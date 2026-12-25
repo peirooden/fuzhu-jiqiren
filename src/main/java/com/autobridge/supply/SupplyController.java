@@ -696,7 +696,7 @@ public final class SupplyController {
                 pickupTicks = 0;
                 statusText = "工作台已挖掉，等待拾取...";
             } else if (result == BlockBreaker.Result.TIMEOUT || result == BlockBreaker.Result.OUT_OF_REACH
-                    || result == BlockBreaker.Result.NO_WORLD) {
+                    || result == BlockBreaker.Result.NO_WORLD || result == BlockBreaker.Result.CANNOT_BREAK) {
                 if (breakSavedSlot >= 0) {
                     player.getInventory().selectedSlot = breakSavedSlot;
                 }

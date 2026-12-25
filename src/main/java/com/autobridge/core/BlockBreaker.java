@@ -37,7 +37,9 @@ public final class BlockBreaker {
         /** 超过预期挖掘时间。 */
         TIMEOUT,
         /** 世界/玩家无效。 */
-        NO_WORLD
+        NO_WORLD,
+        /** 当前游戏模式/权限不允许破坏该方块（如冒险模式）。 */
+        CANNOT_BREAK
     }
 
     private static final int BASE_TIMEOUT_TICKS = 400;
@@ -105,6 +107,10 @@ public final class BlockBreaker {
             }
             return Result.BROKEN;
         }
+        if (client.interactionManager == null) {
+            cancel();
+            return Result.NO_WORLD;
+        }
         if (this.target == null || !this.target.equals(pos)) {
             cancel();
             this.target = pos.toImmutable();
@@ -121,6 +127,11 @@ public final class BlockBreaker {
             return Result.TIMEOUT;
         }
 
+        if (player.isBlockBreakingRestricted(world, pos,
+                client.interactionManager.getCurrentGameMode())) {
+            cancel();
+            return Result.CANNOT_BREAK;
+        }
         activate();
         selectBestTool(player, world, pos);
 
@@ -143,7 +154,10 @@ public final class BlockBreaker {
             return Result.NO_WORLD;
         }
         if (!this.started) {
-            client.interactionManager.attackBlock(pos, blockHit.getSide());
+            if (!client.interactionManager.attackBlock(pos, blockHit.getSide())) {
+                cancel();
+                return Result.CANNOT_BREAK;
+            }
             this.started = true;
             player.swingHand(Hand.MAIN_HAND);
         } else if (client.interactionManager.updateBlockBreakingProgress(pos, blockHit.getSide())) {

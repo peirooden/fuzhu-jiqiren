@@ -18,6 +18,7 @@ import net.minecraft.world.chunk.WorldChunk;
 import com.autobridge.path.model.ActionCosts;
 import com.autobridge.path.model.PathBlockRules;
 import com.autobridge.path.model.PathWorldView;
+import com.autobridge.path.model.SurfaceNavigation;
 /**
  * 基于“拍扁的分类快照”的 {@link PathWorldView} 实现：在主线程一次性把一片有限区域的方块信息
  * 压缩成原始类型数组，之后所有查询都只读这些数组，<b>完全不触碰 {@link ClientWorld}</b>，
@@ -70,7 +71,8 @@ import com.autobridge.path.model.PathWorldView;
  *
  * <h2>内存</h2>
  * <p>内存与“区域体积”成正比且<b>有硬上限</b>：
- * {@code 1 byte/格}（标志位）+ 可选 {@code 4 bytes/格}（挖掘代价）+ {@code 1 byte/区块列}（加载位）。
+ * {@code 2 bytes/格}（标志位 + 门轴/表面偏移/灵魂沙/岩浆块位）+ 可选 {@code 0.5 bytes/格}（可直走楼梯朝向，仅当区域内存在楼梯时分配）
+ * + 可选 {@code 4 bytes/格}（挖掘代价）+ {@code 1 byte/区块列}（加载位）。
  * 默认参数（半径 3 区块、上下各 24 格再加 1 层）在 1.21.1 主世界上约占用 0.6 MB（不含代价数组 2.4 MB）。
  * 区域总格数超过 {@link #MAX_CELLS} 时直接抛 {@link IllegalArgumentException}，避免误传大半径把内存撑爆。
  */
@@ -104,6 +106,12 @@ public final class PathSnapshotWorldView implements PathWorldView {
     private static final byte AUX_FLUID = 1;
     /** 捕获期临时辅助位：该格是坠落方块（{@link FallingBlock}）。 */
     private static final byte AUX_FALLING = 1 << 1;
+
+    /** {@link #doorAxes} 字节的 bit 2（原本空闲）：该格是灵魂沙。 */
+    private static final int DOOR_AXIS_SOUL_SAND = 1 << 2;
+
+    /** {@link #doorAxes} 字节的 bit 7（原本空闲）：该格是岩浆块（供 isMagmaBlock 查询）。 */
+    private static final int DOOR_AXIS_MAGMA_BLOCK = 1 << 7;
 
     /** 可选挖掘代价：无法计算/不可破坏时的哨兵（{@code float} 数组默认值 0 表示“没有值”）。 */
     private static final float NO_BREAK_COST = 0.0F;
@@ -210,12 +218,21 @@ public final class PathSnapshotWorldView implements PathWorldView {
     private final int chunkSizeX;
     private final int chunkSizeZ;
 
+    /** 每列地表脚位数组（索引 {@code (z - minZ) * sizeX + (x - minX)}，未知为 SURFACE_UNKNOWN）。 */
+    private final int[] surfaceFeetY;
+
     private final boolean allowOpenDoors;
     private final boolean breakabilityCaptured;
     private final boolean breakCostsCaptured;
 
     /** 逐格标志位，索引见 {@link #indexOf(int, int, int)}；越界/未加载格保持 0（全部谓词为 false）。 */
     private final byte[] flags;
+    private final byte[] doorAxes;
+    /**
+     * 逐格“可直走楼梯”朝向编码（{@link PathBlockRules#stairWalkUpCode}，每格 4 bit，两格打包进一个字节）；
+     * 区域内没有任何可直走楼梯时为 {@code null}，查询返回 {@code false}。
+     */
+    private final byte[] stairCodes;
     /** 逐格挖掘代价（仅当 {@code captureBreakCosts} 且可破坏时非 0）；可为 {@code null}。 */
     private final float[] breakCosts;
     /** 每个区块列是否在捕获时已加载（索引 = (cz - chunkMinZ) * chunkSizeX + (cx - chunkMinX)）。 */
@@ -246,7 +263,7 @@ public final class PathSnapshotWorldView implements PathWorldView {
      * }
      * // 2) 主线程：用快照视图构造搜索（PathSearch 只用 PathWorldView 接口，不碰世界）
      * PathSearch search = new PathSearch(snapshot, startPos, new GoalXZ(tx, tz),
-     *         5000, 3, true, false, false);
+     *         PurePathSearch.Options.defaults(), null, (BlockPos) null, 500L, 2000L);
      * // 3) 交给后台线程推进，主线程只轮询结果
      * asyncSearch.submit(search, 2_000_000L);
      * }</pre>
@@ -353,12 +370,17 @@ public final class PathSnapshotWorldView implements PathWorldView {
         }
 
         this.flags = new byte[(int) totalCells];
+        this.doorAxes = new byte[(int) totalCells];
         this.breakCosts = this.breakCostsCaptured ? new float[(int) totalCells] : null;
         this.loadedChunks = new boolean[this.chunkSizeX * this.chunkSizeZ];
+        this.surfaceFeetY = new int[this.sizeX * this.sizeZ];
+        Arrays.fill(this.surfaceFeetY, PathWorldView.SURFACE_UNKNOWN);
 
         final long startNanos = System.nanoTime();
-        final int captured = captureInto(world, player);
+        final CaptureResult captureResult = captureInto(world, player);
         this.captureNanos = System.nanoTime() - startNanos;
+        this.stairCodes = captureResult.stairCodes();
+        final int captured = captureResult.capturedChunks();
 
         this.loadedChunkCount = captured;
         if (captured == 0) {
@@ -371,15 +393,21 @@ public final class PathSnapshotWorldView implements PathWorldView {
         }
     }
 
+    /** 主线程捕获结果：已加载区块列数量 + 按需分配的楼梯朝向数组。 */
+    private record CaptureResult(int capturedChunks, byte[] stairCodes) {
+    }
+
     /**
      * 把区域内的方块信息写进 {@link #flags} / {@link #breakCosts}（主线程）。
      *
-     * @return 实际已加载并写入数据的区块列数量
+     * @return 实际已加载并写入数据的区块列数量与楼梯朝向数组
      */
-    private int captureInto(ClientWorld world, ClientPlayerEntity player) {
+    private CaptureResult captureInto(ClientWorld world, ClientPlayerEntity player) {
         final byte[] flags = this.flags;
+        final byte[] doorAxes = this.doorAxes;
         final float[] breakCosts = this.breakCosts;
         final boolean captureBreak = this.breakabilityCaptured;
+        byte[] stairCodes = null;
         // 邻格安全规则（上方坠落方块 / 相邻格流体）用的临时位数组：捕获完就丢，不进入发布对象。
         final byte[] aux = captureBreak ? new byte[flags.length] : null;
 
@@ -409,6 +437,19 @@ public final class PathSnapshotWorldView implements PathWorldView {
                 this.loadedChunks[(cz - this.chunkMinZ) * this.chunkSizeX + (cx - this.chunkMinX)] = true;
                 capturedChunks++;
 
+                // 每列地表脚位：与区块加载循环同步计算（仅主线程读世界，存入不可变数组供后台线程查询）。
+                final BlockPos.Mutable surfaceCursor = new BlockPos.Mutable();
+                final int surfaceX0 = Math.max(this.minX, cx << 4);
+                final int surfaceX1 = Math.min(this.maxX, (cx << 4) + 15);
+                final int surfaceZ0 = Math.max(this.minZ, cz << 4);
+                final int surfaceZ1 = Math.min(this.maxZ, (cz << 4) + 15);
+                for (int sz = surfaceZ0; sz <= surfaceZ1; sz++) {
+                    for (int sx = surfaceX0; sx <= surfaceX1; sx++) {
+                        this.surfaceFeetY[(sz - this.minZ) * this.sizeX + (sx - this.minX)] =
+                                SurfaceNavigation.computeColumnSurface(world, chunk, sx, sz, surfaceCursor);
+                    }
+                }
+
                 final ChunkSection[] sections = chunk.getSectionArray();
                 final int x0 = Math.max(this.minX, cx << 4);
                 final int x1 = Math.min(this.maxX, (cx << 4) + 15);
@@ -420,6 +461,8 @@ public final class PathSnapshotWorldView implements PathWorldView {
                 BlockState lastState = null;
                 byte lastMask = 0;
                 byte lastAux = 0;
+                byte lastDoorAxis = 0;
+                int lastStairCode = 0;
 
                 for (int y = this.minY; y <= this.maxY; y++) {
                     final int sectionIndex = (y >> 4) - (this.bottomY >> 4);
@@ -445,12 +488,25 @@ public final class PathSnapshotWorldView implements PathWorldView {
                             final BlockState state = section.getBlockState(x & 15, localY, localZ);
                             if (state != lastState) {
                                 lastState = state;
-                                lastMask = (byte) stateMask(world, state, cursor.set(x, y, z), stateMasks);
+                                cursor.set(x, y, z);
+                                lastMask = (byte) stateMask(world, state, cursor, stateMasks);
+                                lastDoorAxis = (byte) ((PathBlockRules.doorAxis(state) & 3)
+                                        | (PathBlockRules.isSoulSand(state) ? DOOR_AXIS_SOUL_SAND : 0)
+                                        | (PathBlockRules.isMagmaBlock(state) ? DOOR_AXIS_MAGMA_BLOCK : 0)
+                                        | ((PathBlockRules.surfaceOffset16(world, cursor, state) & 0xF) << 3));
+                                lastStairCode = PathBlockRules.stairWalkUpCode(state);
                                 if (aux != null) {
                                     lastAux = auxBits(state);
                                 }
                             }
                             flags[base] = lastMask;
+                            doorAxes[base] = lastDoorAxis;
+                            if (lastStairCode != 0) {
+                                if (stairCodes == null) {
+                                    stairCodes = new byte[(flags.length + 1) >>> 1];
+                                }
+                                setPackedStairCode(stairCodes, base, lastStairCode);
+                            }
                             if (aux != null) {
                                 aux[base] = lastAux;
                             }
@@ -472,7 +528,16 @@ public final class PathSnapshotWorldView implements PathWorldView {
             flags[i] = (byte) (flags[i] & candidateMask);
         }
 
-        return capturedChunks;
+        return new CaptureResult(capturedChunks, stairCodes);
+    }
+
+    /** 把 4 bit 楼梯朝向编码写入打包数组（下标偶数在低 4 位，奇数在高 4 位）。 */
+    private static void setPackedStairCode(byte[] packed, int index, int code) {
+        int byteIndex = index >>> 1;
+        int shift = (index & 1) << 2;
+        int value = packed[byteIndex] & 0xFF;
+        value = (value & ~(0xF << shift)) | ((code & 0xF) << shift);
+        packed[byteIndex] = (byte) value;
     }
 
     /**
@@ -556,7 +621,8 @@ public final class PathSnapshotWorldView implements PathWorldView {
         if (PathBlockRules.canWalkThrough(world, pos, this.allowOpenDoors)) {
             mask |= FLAG_PASSABLE;
         }
-        if (PathBlockRules.canWalkOn(world, pos)) {
+        // 结构判定：岩浆块不可站立，是否可踩由搜索/执行层结合冻结选项与 isMagmaBlock 决定。
+        if (PathBlockRules.canWalkOn(world, pos, false)) {
             mask |= FLAG_WALKABLE_ON;
         }
         if (PathBlockRules.canFullyPassThrough(world, pos)) {
@@ -709,9 +775,51 @@ public final class PathSnapshotWorldView implements PathWorldView {
     }
 
     @Override
+    public int doorAxis(int x, int y, int z) {
+        int index = indexOf(x, y, z);
+        return index >= 0 ? this.doorAxes[index] & 3 : 0;
+    }
+
+    @Override
+    public int surfaceOffset16(int x, int y, int z) {
+        int index = indexOf(x, y, z);
+        return index >= 0 ? (this.doorAxes[index] >>> 3) & 0xF : 0;
+    }
+
+    @Override
     public boolean isClimbable(int x, int y, int z) {
         int index = indexOf(x, y, z);
         return index >= 0 && (this.flags[index] & FLAG_CLIMBABLE) != 0;
+    }
+
+    @Override
+    public boolean isSoulSand(int x, int y, int z) {
+        int index = indexOf(x, y, z);
+        return index >= 0 && (this.doorAxes[index] & DOOR_AXIS_SOUL_SAND) != 0;
+    }
+
+    @Override
+    public boolean isMagmaBlock(int x, int y, int z) {
+        int index = indexOf(x, y, z);
+        return index >= 0 && (this.doorAxes[index] & DOOR_AXIS_MAGMA_BLOCK) != 0;
+    }
+
+    @Override
+    public boolean isStairWalkUp(int x, int y, int z, int stepX, int stepZ) {
+        int index = indexOf(x, y, z);
+        if (index < 0) {
+            return false;
+        }
+        return PathBlockRules.stairWalkUpCodeMatches(stairCodeAt(index), stepX, stepZ);
+    }
+
+    private int stairCodeAt(int index) {
+        byte[] packed = this.stairCodes;
+        if (packed == null) {
+            return 0;
+        }
+        int value = packed[index >>> 1] & 0xFF;
+        return (index & 1) == 0 ? (value & 0xF) : ((value >>> 4) & 0xF);
     }
 
     /**
@@ -731,6 +839,19 @@ public final class PathSnapshotWorldView implements PathWorldView {
      * 区域外的区块返回 {@code false}，因此 {@link com.autobridge.path.search.PathSearch} 的 {@code isColumnLoaded}
      * 检查会自动把搜索限制在捕获区域内。
      */
+    @Override
+    public int surfaceFeetY(int x, int z) {
+        final int dx = x - this.minX;
+        final int dz = z - this.minZ;
+        if (dx < 0 || dx >= this.sizeX || dz < 0 || dz >= this.sizeZ) {
+            return SURFACE_UNKNOWN;
+        }
+        if (!isChunkLoaded(x >> 4, z >> 4)) {
+            return SURFACE_UNKNOWN;
+        }
+        return this.surfaceFeetY[dz * this.sizeX + dx];
+    }
+
     @Override
     public boolean isChunkLoaded(int chunkX, int chunkZ) {
         int dx = chunkX - this.chunkMinX;
@@ -862,9 +983,13 @@ public final class PathSnapshotWorldView implements PathWorldView {
 
     /** 快照占用的内存估算（字节）。 */
     public long getApproximateMemoryBytes() {
-        long bytes = this.flags.length + this.loadedChunks.length;
+        long bytes = this.flags.length + this.doorAxes.length + this.loadedChunks.length
+                + (long) this.surfaceFeetY.length * 4L;
         if (this.breakCosts != null) {
             bytes += this.breakCosts.length * 4L;
+        }
+        if (this.stairCodes != null) {
+            bytes += this.stairCodes.length;
         }
         return bytes;
     }

@@ -4,6 +4,7 @@ import com.autobridge.path.model.PathBlockRules;
 
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.EmptyBlockView;
@@ -95,6 +96,32 @@ public final class MineFilter {
         return this.ores;
     }
 
+    /** 是否为当前选中的资源类目标（原木/甘蔗/竹子/圆石/沙子）的掉落物；挖矿时不应拿这些物品当垫脚/搭路方块。 */
+    public boolean isReachResourceDrop(ItemStack stack) {
+        if (this.mode != Mode.ORES || stack == null || stack.isEmpty()) {
+            return false;
+        }
+        for (MineOre ore : this.ores) {
+            if (ore.usesReachMining() && ore.matchesDrop(stack)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 方块是否属于“靠近后直接破坏”的资源类目标（沙子/甘蔗/竹子/原木/圆石）。 */
+    public boolean isReachResource(BlockState state) {
+        if (this.mode != Mode.ORES || state == null) {
+            return false;
+        }
+        for (MineOre ore : this.ores) {
+            if (ore.usesReachMining() && ore.matches(state)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 仅基于方块状态（不读世界）的预筛：区块 section 级 hasAny 使用。 */
     public boolean matchesState(BlockState state) {
         if (state == null || state.isAir()) {
@@ -105,6 +132,10 @@ public final class MineFilter {
         }
         if (PathBlockRules.isHazardous(state)) {
             return false;
+        }
+        if (this.mode == Mode.ORES && isReachResource(state)) {
+            // 沙子是重力方块、甘蔗/竹子没有完整碰撞箱且常邻水：选中的资源类目标单独放行
+            return true;
         }
         if (state.isOf(Blocks.ICE)) {
             return false; // 挖冰会化成水
@@ -135,16 +166,35 @@ public final class MineFilter {
         if (this.mode == Mode.ORES && !isOreSelected(state)) {
             return false;
         }
+        if (this.mode == Mode.ORES && isReachResource(state)) {
+            return MineRules.canMineReachTarget(world, pos, state);
+        }
         return MineRules.plausibleToBreak(world, pos);
     }
 
-    /** 掉落物（ItemStack）是否匹配所选矿种；全部方块模式下由调用方按掉落位置限定范围。 */
+    /** 掉落物（ItemStack）是否匹配当前目标；ALL 模式只接受矿种掉落或可挖方块的 BlockItem 掉落。 */
     public boolean matchesDrop(ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             return false;
         }
         if (this.mode == Mode.ALL) {
-            return true;
+            for (MineOre ore : MineOre.values()) {
+                if (ore.matchesDrop(stack)) {
+                    return true;
+                }
+            }
+            if (stack.getItem() instanceof BlockItem blockItem) {
+                BlockState state = blockItem.getBlock().getDefaultState();
+                if (!state.getFluidState().isEmpty() || PathBlockRules.isHazardous(state)) {
+                    return false;
+                }
+                if (state.isOf(Blocks.ICE) || state.isOf(Blocks.MOVING_PISTON)
+                        || state.getBlock() instanceof net.minecraft.block.InfestedBlock) {
+                    return false;
+                }
+                return state.getHardness(EmptyBlockView.INSTANCE, BlockPos.ORIGIN) >= 0.0F;
+            }
+            return false;
         }
         for (MineOre ore : this.ores) {
             if (ore.matchesDrop(stack)) {

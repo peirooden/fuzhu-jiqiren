@@ -2,6 +2,7 @@ package com.autobridge.path.planning;
 
 import java.util.List;
 
+import com.autobridge.config.PathingConfig;
 import com.autobridge.path.search.AsyncPathSearch;
 import com.autobridge.path.search.PathSearch;
 
@@ -19,7 +20,8 @@ import com.autobridge.path.model.Goal;
  *       {@link AsyncPathSearch} 工作线程在后台推进——<b>不阻塞主线程、也不打断</b>主流程的异步/同步搜索；</li>
  *   <li>每 tick 由 {@link #tick(Goal)} 轮询完成情况：成功就把结果缓存成 {@link Segment}，
  *       失败/超时/取消则进入退避期（{@link #FAILURE_BACKOFF_MILLIS}），不会每 tick 重启；</li>
- *   <li>当前路径走完时宿主调用 {@link #ready()} 取缓存段并自行决定拼接（起点吻合/玩家已在段上）或丢弃；</li>
+ *   <li>当前路径仍在执行（可安全取消）或刚走完时，宿主调用 {@link #ready()} 取缓存段并自行决定拼接
+ *       （执行中实时拼接到末端 / 走完后从玩家所在节点续上；不吻合或重叠则丢弃）；</li>
  *   <li><b>陈旧保护</b>：预规划期间目标变了（{@link Goal#equals} 不等）→ 立刻丢弃；
  *       段的终点如果不满足（新的）目标且不是部分路径 → 也丢弃；
  *       段在缓存里超过 {@link #MAX_SEGMENT_AGE_MILLIS} 没被使用 → 丢弃。
@@ -45,7 +47,11 @@ public final class NextSegmentPlanner implements AutoCloseable {
     /** 预规划结果在缓存里最长保留多久（毫秒）；超时未用掉就丢弃。 */
     public static final long MAX_SEGMENT_AGE_MILLIS = 3000L;
 
-    /** 单次预规划的最长运行时间（毫秒）；超过就取消并进入退避。 */
+    /**
+     * 单次预规划的最长运行时间下限（毫秒）；实际使用
+     * {@code max(MAX_RUN_MILLIS, planAheadFailureTimeoutMS + 1000)}，保证外部兜底不会早于
+     * 搜索自身的 plan-ahead 失败超时。
+     */
     public static final long MAX_RUN_MILLIS = 3000L;
 
     /** 失败/取消/超时后的退避时间（毫秒），避免每 tick 重启。 */
@@ -169,7 +175,7 @@ public final class NextSegmentPlanner implements AutoCloseable {
                 if (completion != null) {
                     this.inFlight = false;
                     handleCompletion(completion, now);
-                } else if (now - this.runStartMillis > MAX_RUN_MILLIS) {
+                } else if (now - this.runStartMillis > maxRunMillis()) {
                     this.async.cancel();
                     this.inFlight = false;
                     this.runStartMillis = 0L;
@@ -220,6 +226,16 @@ public final class NextSegmentPlanner implements AutoCloseable {
         discardCount++;
     }
 
+    /** 预规划搜索的自身超时预算来自 PathingConfig.planAhead*；这里只计算比它更长的外部兜底。 */
+    private static long maxRunMillis() {
+        long failureMs = PathingConfig.planAheadFailureTimeoutMS > 0L
+                ? PathingConfig.planAheadFailureTimeoutMS
+                : PathingConfig.DEFAULT_PLAN_AHEAD_FAILURE_TIMEOUT_MS;
+        failureMs = Math.max(PathingConfig.MIN_PLAN_AHEAD_FAILURE_TIMEOUT_MS,
+                Math.min(PathingConfig.MAX_PLAN_AHEAD_FAILURE_TIMEOUT_MS, failureMs));
+        return Math.max(MAX_RUN_MILLIS, failureMs + 1000L);
+    }
+
     // ---------------------------------------------------------------- 提交
 
     /**
@@ -251,6 +267,10 @@ public final class NextSegmentPlanner implements AutoCloseable {
 
     /**
      * 提交一次后台预规划。
+     *
+     * <p>宿主应使用 plan-ahead 时间预算构造 {@code search}
+     * （{@code PathingConfig.planAheadPrimaryTimeoutMS / planAheadFailureTimeoutMS}）；
+     * 本类只负责在后台线程推进并轮询结果。
      *
      * @param search 已构造好的搜索（必须用不可变世界视图 + 冻结上下文）
      * @param start  预规划起点（当前路径的终点）

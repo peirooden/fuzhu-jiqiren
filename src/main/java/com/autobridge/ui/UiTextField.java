@@ -132,8 +132,9 @@ public final class UiTextField {
     public void render(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY) {
         boolean hover = contains(mouseX, mouseY);
         int border = focused ? UiTheme.ACCENT : (hover ? UiTheme.BORDER_STRONG : UiTheme.BORDER);
-        UiDraw.roundedRect(ctx, x, y, w, h, 6, border);
-        UiDraw.roundedRect(ctx, x + 1, y + 1, w - 2, h - 2, 5, UiTheme.FIELD);
+        UiDraw.roundedRect(ctx, x, y, w, h, 0, border);
+        int fill = focused ? UiDraw.blend(UiTheme.FIELD, UiTheme.ACCENT, 0.16F) : UiTheme.FIELD;
+        UiDraw.roundedRect(ctx, x + 1, y + 1, w - 2, h - 2, 0, fill);
         int pad = 6;
         int innerW = w - pad * 2;
         int ty = y + (h - 8) / 2;
@@ -141,19 +142,20 @@ public final class UiTextField {
         int textW = tr.getWidth(display);
         if (!text.isEmpty() && selectAll) {
             int selW = Math.min(innerW, tr.getWidth(text)) + 6;
-            UiDraw.roundedRect(ctx, x + 3, y + 3, selW, h - 6, 4, UiTheme.ACCENT_DIM);
+            UiDraw.roundedRect(ctx, x + 3, y + 3, selW, h - 6, 0, UiDraw.blend(fill, UiTheme.ACCENT, 0.45F));
         }
         if (text.isEmpty()) {
-            ctx.drawText(tr, UiDraw.trim(tr, placeholder, innerW), x + pad, ty, UiTheme.MUTED, false);
+            ctx.drawText(tr, UiDraw.trim(tr, placeholder, innerW), x + pad, ty,
+                    UiDraw.blend(UiTheme.FIELD, UiTheme.FIELD_TEXT, 0.55F), false);
         } else {
             while (tr.getWidth(display) > innerW && display.length() > 1) {
                 display = display.substring(1);
             }
-            ctx.drawText(tr, display, x + pad, ty, UiTheme.TEXT, false);
+            ctx.drawText(tr, display, x + pad, ty, UiTheme.FIELD_TEXT, false);
         }
         if (focused && ((System.currentTimeMillis() - blinkStart) / 500L) % 2 == 0) {
             int cx = x + pad + Math.min(innerW - 1, textW + 1);
-            ctx.fill(cx, y + 5, cx + 1, y + h - 5, UiTheme.ACCENT);
+            ctx.fill(cx, y + 5, cx + 1, y + h - 5, UiTheme.FIELD_TEXT);
         }
     }
 

@@ -7,6 +7,7 @@ import net.minecraft.util.math.BlockPos;
 import com.autobridge.path.model.Goal;
 import com.autobridge.path.model.GoalBlock;
 import com.autobridge.path.model.GoalNear;
+import com.autobridge.path.model.GoalSurfaceXZ;
 /**
  * “前往某个方块坐标”进程：持有一个目标 {@link BlockPos}，生成 {@link GoalBlock}（精确到达）
  * 或 {@link GoalNear}（到达指定半径内）。
@@ -50,6 +51,9 @@ public final class GotoProcess implements PathProcess {
     /** 当前目标（由 target/radius 派生，{@code target == null} 时为 {@code null}）。 */
     private Goal goal;
 
+    /** 是否为“地表模式”目标（用于显示/日志；目标解析为精确落点后仍保持该标记）。 */
+    private boolean surface;
+
     /**
      * 不带到达判定的构造：任务结束由接入方（PathController）判断。
      */
@@ -86,13 +90,50 @@ public final class GotoProcess implements PathProcess {
      * @param radius 允许的 3D 距离半径；{@code <= 0} 表示精确到达（生成 {@link GoalBlock}）
      */
     public void setTarget(BlockPos target, double radius) {
+        applyTarget(target, radius, false, null);
+    }
+
+    /**
+     * 设置“寻路到地表”目标：目标区块未加载时只保存 X/Z 与预测地表脚位（{@link GoalSurfaceXZ}），
+     * 等区块加载后由 {@link #setSurfaceTarget(BlockPos)} 解析为实际地表落点。
+     *
+     * @param predictedFeetY 地图预测的地表脚位 Y；未知时传 {@link GoalSurfaceXZ#UNKNOWN_Y}
+     */
+    public void goToSurface(int x, int z, int predictedFeetY) {
+        int labelY = predictedFeetY == GoalSurfaceXZ.UNKNOWN_Y ? 64 : predictedFeetY;
+        this.target = new BlockPos(x, labelY, z);
+        this.radius = 0.0;
+        this.arrived = false;
+        this.failed = false;
+        this.forceRevalidate = true;
+        this.surface = true;
+        this.goal = new GoalSurfaceXZ(x, z, predictedFeetY);
+    }
+
+    /**
+     * 地表目标区块已加载：把目标更新为解析出的精确地表脚位。
+     */
+    public void setSurfaceTarget(BlockPos resolved) {
+        if (resolved == null) {
+            cancel();
+            return;
+        }
+        applyTarget(resolved, 0.0, true, new GoalBlock(resolved.getX(), resolved.getY(), resolved.getZ()));
+    }
+
+    private void applyTarget(BlockPos target, double radius, boolean surface, Goal explicitGoal) {
         this.target = target;
         this.radius = (Double.isFinite(radius) && radius > 0.0) ? radius : 0.0;
         this.arrived = false;
         this.failed = false;
         this.forceRevalidate = true;
+        this.surface = surface;
         if (target == null) {
             this.goal = null;
+            return;
+        }
+        if (explicitGoal != null) {
+            this.goal = explicitGoal;
             return;
         }
         this.goal = this.radius > 0.0
@@ -146,7 +187,12 @@ public final class GotoProcess implements PathProcess {
         if (this.target == null) {
             return "前往（未激活）";
         }
-        String base = "前往 (" + this.target.getX() + ", " + this.target.getY() + ", " + this.target.getZ() + ")";
+        String base = (this.surface ? "前往地表 (" : "前往 (")
+                + this.target.getX() + ", " + this.target.getY() + ", " + this.target.getZ() + ")";
+        if (this.surface && this.goal instanceof GoalSurfaceXZ surfaceGoal
+                && !surfaceGoal.hasPreferredY()) {
+            base = "前往地表 (" + this.target.getX() + ", ?, " + this.target.getZ() + ")";
+        }
         if (this.radius > 0.0) {
             base += " 半径 " + this.radius;
         }
@@ -184,6 +230,7 @@ public final class GotoProcess implements PathProcess {
         this.target = null;
         this.goal = null;
         this.radius = 0.0;
+        this.surface = false;
         this.forceRevalidate = false;
         this.arrived = false;
         this.failed = false;

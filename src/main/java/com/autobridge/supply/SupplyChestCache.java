@@ -1,5 +1,6 @@
 package com.autobridge.supply;
 
+import com.autobridge.core.WorldScope;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
@@ -38,7 +39,8 @@ import java.util.Properties;
 public final class SupplyChestCache {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("AutoBridge Supply");
-    private static final String FILE_NAME = "autobridge_supply_cache.properties";
+    private static final String WORLD_DIR_NAME = "autobridge_supply";
+    private static final String WORLD_CACHE_FILE = "cache.properties";
 
     private static final String KEY_PREFIX = "chest.";
     private static final int SAVE_INTERVAL_TICKS = 40;
@@ -87,6 +89,7 @@ public final class SupplyChestCache {
 
     private static boolean loaded;
     private static boolean dirty;
+    private static String activeWorldKey = "";
 
     private static String lastInteractDimension;
     private static BlockPos lastInteractPos;
@@ -99,8 +102,10 @@ public final class SupplyChestCache {
     private SupplyChestCache() {
     }
 
-    private static Path configPath() {
-        return FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
+    private static Path worldCachePath() {
+        return WorldScope.resolveWorldFile(
+                FabricLoader.getInstance().getConfigDir().resolve(WORLD_DIR_NAME),
+                activeWorldKey, WORLD_CACHE_FILE);
     }
 
     private static String key(String dimension, BlockPos pos) {
@@ -114,13 +119,42 @@ public final class SupplyChestCache {
     }
 
     public static void load() {
-        if (loaded) {
+        loaded = true;
+        activeWorldKey = "";
+        dirty = false;
+        CACHE.clear();
+        trackedScreen = null;
+        trackedChests = List.of();
+        trackedDimension = null;
+        ticksSinceSave = 0;
+        lastInteractPos = null;
+        lastInteractDimension = null;
+    }
+
+    /** 存档/服务器切换时保存旧世界缓存、清空内存并加载新世界缓存文件。 */
+    public static void switchWorld(String worldKey) {
+        String next = worldKey == null ? "" : worldKey;
+        if (loaded && next.equals(activeWorldKey)) {
             return;
         }
+        if (loaded && dirty && !activeWorldKey.isEmpty()) {
+            save();
+        }
+        activeWorldKey = next;
         loaded = true;
+        dirty = false;
         CACHE.clear();
-        Path path = configPath();
-        if (!Files.exists(path)) {
+        trackedScreen = null;
+        trackedChests = List.of();
+        trackedDimension = null;
+        ticksSinceSave = 0;
+        lastInteractPos = null;
+        lastInteractDimension = null;
+        if (activeWorldKey.isEmpty()) {
+            return;
+        }
+        Path path = worldCachePath();
+        if (path == null || !Files.exists(path)) {
             return;
         }
         Properties props = new Properties();
@@ -140,10 +174,20 @@ public final class SupplyChestCache {
                 CACHE.put(chestKey, inv);
             }
         }
-        LOGGER.info("[AutoBridge Supply] supply chest cache loaded: entries={}", CACHE.size());
+        LOGGER.info("[AutoBridge Supply] supply chest cache loaded: world={} entries={}",
+                activeWorldKey, CACHE.size());
     }
 
     public static void save() {
+        if (activeWorldKey.isEmpty()) {
+            dirty = false;
+            return;
+        }
+        Path path = worldCachePath();
+        if (path == null) {
+            dirty = false;
+            return;
+        }
         Properties props = new Properties();
         for (Map.Entry<String, CachedInventory> entry : CACHE.entrySet()) {
             CachedInventory inv = entry.getValue();
@@ -163,8 +207,13 @@ public final class SupplyChestCache {
             }
             props.setProperty(KEY_PREFIX + entry.getKey(), sb.toString());
         }
-        try (OutputStream out = Files.newOutputStream(configPath())) {
-            props.store(out, "AutoBridge Special - cached supply chest inventories");
+        try {
+            if (path.getParent() != null) {
+                Files.createDirectories(path.getParent());
+            }
+            try (OutputStream out = Files.newOutputStream(path)) {
+                props.store(out, "AutoBridge Special - cached supply chest inventories for this world");
+            }
         } catch (IOException e) {
             LOGGER.warn("[AutoBridge Supply] failed to write supply cache: {}", e.toString());
         }
@@ -265,6 +314,7 @@ public final class SupplyChestCache {
         if (client == null) {
             return;
         }
+        SupplyConfig.tick(client);
         ensureLoaded();
         Screen screen = client.currentScreen;
         if (screen != trackedScreen) {

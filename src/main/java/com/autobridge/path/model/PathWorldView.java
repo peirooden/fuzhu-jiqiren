@@ -12,6 +12,17 @@ package com.autobridge.path.model;
  */
 public interface PathWorldView {
 
+    /** 地表高度未知（未加载/空列/视图不支持）时的哨兵值。 */
+    int SURFACE_UNKNOWN = Integer.MIN_VALUE;
+
+    /**
+     * 指定列（方块 X/Z）的地表脚位 Y：最高非植被可站立支撑面上方一格；水体列取最高水面格 Y。
+     * 默认返回 {@link #SURFACE_UNKNOWN}，旧测试视图可继续工作（地表模式只在真实视图启用）。
+     */
+    default int surfaceFeetY(int x, int z) {
+        return SURFACE_UNKNOWN;
+    }
+
     /**
      * 玩家脚/头能否处于此格：空气、可穿过（含水可游、允许开门时的木门/栅栏门、低矮可踩方块等）且非危险方块。
      */
@@ -19,6 +30,7 @@ public interface PathWorldView {
 
     /**
      * 能否站在这格方块的上方（即该格是完整支撑面，如满方块/台阶/地毯/雪层），且不是液体/危险方块。
+     * 这是结构判定：岩浆块不是结构可站立面，搜索/执行层需结合 {@link #isMagmaBlock} 与冻结选项决定是否踩岩浆块。
      */
     boolean isWalkableOn(int x, int y, int z);
 
@@ -65,6 +77,33 @@ public interface PathWorldView {
     }
 
     /**
+     * 这格是否是熔岩（含流动熔岩/含水方块对应岩浆）。用于放置流体检查；默认 false 保持旧视图兼容。
+     */
+    default boolean isLava(int x, int y, int z) {
+        return false;
+    }
+
+    /**
+     * 这格液体是否为静止源（源方块）；未知/旧视图默认 false（按流动流体保守处理）。
+     */
+    default boolean isFluidSource(int x, int y, int z) {
+        return false;
+    }
+
+    /**
+     * 门/栅栏门的朝向轴编码：{@code 0} = 不是门/栅栏门，{@code 1} = X 轴，{@code 2} = Z 轴。
+     * 默认 {@code 0}。
+     */
+    default int doorAxis(int x, int y, int z) {
+        return 0;
+    }
+
+    /** 节点格内低矮可穿过方块（底部台阶/地毯/雪层）的顶面偏移，单位 1/16 格；无则 0。 */
+    default int surfaceOffset16(int x, int y, int z) {
+        return 0;
+    }
+
+    /**
      * 这格方块是否可攀爬（梯子、藤蔓、脚手架等）。默认 {@code false}。
      */
     default boolean isClimbable(int x, int y, int z) {
@@ -80,16 +119,28 @@ public interface PathWorldView {
     }
 
     /**
-     * 这格下方是否是灵魂沙（灵魂沙会显著降低行走速度）。默认 {@code false}；
-     * 仅 {@link com.autobridge.path.view.ClientPathWorldView} 实现（{@link com.autobridge.path.view.PathSnapshotWorldView} 与缓存视图不保存该信息）。
+     * 这格是否是灵魂沙（灵魂沙会显著降低行走速度）。默认 {@code false}。
+     * 客户端视图、快照视图与区块缓存视图均会保存并返回该信息；未加载/越界格返回 {@code false}。
      */
     default boolean isSoulSand(int x, int y, int z) {
         return false;
     }
 
     /**
-     * 这格是否是岩浆块（{@code allowWalkOnMagmaBlocks} 打开时可作为可站立支撑）。
-     * 默认 {@code false}；当前仅 {@link com.autobridge.path.view.ClientPathWorldView} 实现，供后续缓存/执行层扩展。
+     * true iff the block at (x,y,z) is a bottom-half straight stair whose FACING matches step (dx,dz)
+     * horizontal direction (dx/dz one of +/-1/0 cardinal).
+     *
+     * <p>与 Baritone {@code StairSteps.walkUp} 一致：{@code block instanceof StairsBlock}、
+     * {@code HALF == BOTTOM}、{@code SHAPE == STRAIGHT}、{@code FACING} 为水平方向且其
+     * X/Z 偏移分别等于 {@code stepX}/{@code stepZ}。未加载/越界格返回 {@code false}。
+     */
+    default boolean isStairWalkUp(int x, int y, int z, int stepX, int stepZ) {
+        return false;
+    }
+
+    /**
+     * 这格是否是岩浆块。默认 {@code false}；客户端视图、快照视图与区块缓存视图都会保存并返回该位。
+     * 视图自身不读取全局开关，搜索/执行层结合冻结选项决定是否把岩浆块当作可站立支撑。
      */
     default boolean isMagmaBlock(int x, int y, int z) {
         return false;

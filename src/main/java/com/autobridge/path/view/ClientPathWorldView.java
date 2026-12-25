@@ -2,13 +2,17 @@ package com.autobridge.path.view;
 
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.chunk.ChunkStatus;
+import net.minecraft.world.chunk.WorldChunk;
 
 import com.autobridge.path.model.PathBlockRules;
 import com.autobridge.path.model.PathWorldView;
+import com.autobridge.path.model.SurfaceNavigation;
 /**
  * {@link PathWorldView} 的客户端实现，包装一个 {@link ClientWorld}，只允许在主线程使用。
  *
@@ -77,6 +81,10 @@ public final class ClientPathWorldView implements PathWorldView {
     private final Long2ByteOpenHashMap waterCache = new Long2ByteOpenHashMap();
     private final Long2ByteOpenHashMap climbableCache = new Long2ByteOpenHashMap();
     private final Long2DoubleOpenHashMap breakCostCache = new Long2DoubleOpenHashMap();
+    /** 每列地表脚位缓存（键 = (x,z) 打包）；哨兵用 {@link #SURFACE_CACHE_MISS} 区分未命中。 */
+    private final Long2IntOpenHashMap surfaceCache = new Long2IntOpenHashMap();
+    private final BlockPos.Mutable surfaceCursor = new BlockPos.Mutable();
+    private static final int SURFACE_CACHE_MISS = Integer.MIN_VALUE + 1;
 
     /**
      * 旧构造：无玩家信息、允许开门（与 {@code new ClientPathWorldView(world, null, true)} 等价）。
@@ -110,6 +118,25 @@ public final class ClientPathWorldView implements PathWorldView {
         this.height = world.getHeight();
         // 挖掘代价缓存的“未命中”用 NaN 表示（fastutil 默认返回 0.0，而 0.0 不是合法的挖掘代价）。
         this.breakCostCache.defaultReturnValue(BREAK_COST_MISS);
+        this.surfaceCache.defaultReturnValue(SURFACE_CACHE_MISS);
+    }
+
+    @Override
+    public int surfaceFeetY(int x, int z) {
+        if (!isColumnLoaded(x, z)) {
+            return SURFACE_UNKNOWN;
+        }
+        long key = (((long) (x & 0x3FFFFFF)) << 26) | (z & 0x3FFFFFF);
+        int cached = this.surfaceCache.get(key);
+        if (cached != SURFACE_CACHE_MISS) {
+            return cached;
+        }
+        int result = SURFACE_UNKNOWN;
+        if (this.world.getChunkManager().getChunk(x >> 4, z >> 4, ChunkStatus.FULL, false) instanceof WorldChunk chunk) {
+            result = SurfaceNavigation.computeColumnSurface(this.world, chunk, x, z, this.surfaceCursor);
+        }
+        this.surfaceCache.put(key, result);
+        return result;
     }
 
     /**
@@ -255,6 +282,44 @@ public final class ClientPathWorldView implements PathWorldView {
     }
 
     @Override
+    public boolean isLava(int x, int y, int z) {
+        if (!inHeight(y) || !isColumnLoaded(x, z)) {
+            return false;
+        }
+        this.cursor.set(x, y, z);
+        return PathBlockRules.isLava(this.world.getBlockState(this.cursor));
+    }
+
+    @Override
+    public boolean isFluidSource(int x, int y, int z) {
+        if (!inHeight(y) || !isColumnLoaded(x, z)) {
+            return false;
+        }
+        this.cursor.set(x, y, z);
+        var fluid = this.world.getBlockState(this.cursor).getFluidState();
+        return !fluid.isEmpty() && fluid.isStill();
+    }
+
+    @Override
+    public int doorAxis(int x, int y, int z) {
+        if (!inHeight(y) || !isColumnLoaded(x, z)) {
+            return 0;
+        }
+        this.cursor.set(x, y, z);
+        return PathBlockRules.doorAxis(this.world.getBlockState(this.cursor));
+    }
+
+    @Override
+    public int surfaceOffset16(int x, int y, int z) {
+        if (!inHeight(y) || !isColumnLoaded(x, z)) {
+            return 0;
+        }
+        this.cursor.set(x, y, z);
+        BlockState state = this.world.getBlockState(this.cursor);
+        return PathBlockRules.surfaceOffset16(this.world, this.cursor, state);
+    }
+
+    @Override
     public boolean isClimbable(int x, int y, int z) {
         if (!inHeight(y)) {
             return false;
@@ -280,6 +345,15 @@ public final class ClientPathWorldView implements PathWorldView {
         }
         this.cursor.set(x, y, z);
         return PathBlockRules.isSoulSand(this.world.getBlockState(this.cursor));
+    }
+
+    @Override
+    public boolean isStairWalkUp(int x, int y, int z, int stepX, int stepZ) {
+        if (!inHeight(y) || !isColumnLoaded(x, z)) {
+            return false;
+        }
+        this.cursor.set(x, y, z);
+        return PathBlockRules.isStairWalkUp(this.world.getBlockState(this.cursor), stepX, stepZ);
     }
 
     @Override

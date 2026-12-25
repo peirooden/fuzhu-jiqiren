@@ -24,6 +24,13 @@ public final class PathNode {
     /** 回溯指针。 */
     public PathNode previous;
 
+    /**
+     * 到达本节点所选的边类型序号（{@code Moves.values()[moveOrdinal]}）。
+     * 搜索期由 relax 在选择/替换前驱时同步写入；尚未入边（起点）为 -1。
+     * 只存序号不存枚举/Movement 引用，避免搜索热路径产生额外对象引用。
+     */
+    public int moveOrdinal = -1;
+
     /** 在二叉堆中的下标；-1 表示不在堆里。仅供二叉堆实现维护。 */
     private int heapPosition = -1;
 

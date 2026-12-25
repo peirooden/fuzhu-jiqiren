@@ -1,0 +1,15 @@
+accessWidener v2 named
+
+# SpriteColorSampler reads a sprite's un-stitched frame-0 source image directly
+# (rather than reading back the stitched atlas texture) to box-filter its colors.
+accessible field net/minecraft/client/texture/SpriteContents mipmapLevelsImages [Lnet/minecraft/client/texture/NativeImage;
+
+# ChunkLoadStateAccess reads the authoritative effective level without loading a missing chunk.
+accessible method net/minecraft/server/world/ServerChunkLoadingManager getChunkHolder (J)Lnet/minecraft/server/world/ChunkHolder;
+
+# GameOptionsMixin (gamma-utils style) skips vanilla gamma option IO via acceptProfiledOptions.
+accessible class net/minecraft/client/option/GameOptions$OptionVisitor
+
+# PlacementPlanner calls BlockItem.getPlacementState virtually so VerticallyAttachableBlockItem
+# (torches/signs/heads) can produce its wall-mounted placement state during simulation.
+accessible method net/minecraft/item/BlockItem getPlacementState (Lnet/minecraft/item/ItemPlacementContext;)Lnet/minecraft/block/BlockState;

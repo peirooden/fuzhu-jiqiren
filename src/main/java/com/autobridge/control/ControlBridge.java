@@ -197,9 +197,11 @@ public final class ControlBridge {
         paused = !paused;
         if (paused) {
             AiControl.clearIntent(client);
-            Services.pathing().stop("AI 控制已暂停");
+            // 暂停不再直接 stop 掉任务：保留任务/账本状态并冻结执行；停止仍由 stop_* 工具单独触发。
+            Services.pathing().setPaused(true);
             notifyPlayer(client, "AI 控制已暂停（按 K 恢复）");
         } else {
+            Services.pathing().setPaused(false);
             notifyPlayer(client, "AI 控制已恢复");
         }
     }

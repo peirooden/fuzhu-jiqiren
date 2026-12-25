@@ -16,6 +16,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.autobridge.config.PathingConfig;
+import com.autobridge.build.BuildPathingConfig;
 import com.autobridge.path.cost.CalculationContext;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -63,7 +64,7 @@ import com.autobridge.path.process.ChunkExplorationView;
  *       没有 Baritone 的 512x512 区域文件、区块位图压缩、WorldScanner 方块搜索；</li>
  *   <li>不做：方块变化自动失效（需要调用方在放置/挖掘后调用 {@link #invalidateChunk} 或
  *       {@link #markBlockChanged}，或由主线程每 tick 捕获时依赖外部失效）；</li>
- *   <li>持久化缓存不包含逐格挖掘代价/灵魂沙/岩浆块信息（见 {@link PathChunkData} 文档）。</li>
+ *   <li>持久化缓存不包含逐格挖掘代价；灵魂沙、岩浆块位与楼梯朝向随区块数据保存（见 {@link PathChunkData} 文档）。</li>
  * </ul>
  */
 public final class WorldCacheService implements ChunkExplorationView {
@@ -238,7 +239,7 @@ public final class WorldCacheService implements ChunkExplorationView {
         // 先锁定当前配置对应的打包语义，再从磁盘加载；不匹配的持久化区块会在 loadSessionFromDiskLocked 里被丢弃。
         this.packedOptionsInitialized = true;
         this.packedAllowOpenDoors = PathingConfig.allowOpenDoors;
-        this.packedBreakability = PathingConfig.allowBreak;
+        this.packedBreakability = PathingConfig.allowBreak || BuildPathingConfig.allowBreak;
         this.sessionSwitchCount++;
         if (this.persistenceEnabled) {
             loadSessionFromDiskLocked();
@@ -301,7 +302,7 @@ public final class WorldCacheService implements ChunkExplorationView {
             return;
         }
         boolean allowOpenDoors = PathingConfig.allowOpenDoors;
-        boolean captureBreakability = PathingConfig.allowBreak;
+        boolean captureBreakability = PathingConfig.allowBreak || BuildPathingConfig.allowBreak;
         ensurePackedOptionsLocked(allowOpenDoors, captureBreakability);
         captureAroundLocked(world, player, this.captureRadiusChunks, this.captureBudgetNanos,
                 this.maxChunksPerTick, allowOpenDoors, captureBreakability);
@@ -461,7 +462,7 @@ public final class WorldCacheService implements ChunkExplorationView {
             throw new NullPointerException("world");
         }
         ensureSessionLocked(world);
-        boolean captureBreakability = PathingConfig.allowBreak;
+        boolean captureBreakability = PathingConfig.allowBreak || BuildPathingConfig.allowBreak;
         ensurePackedOptionsLocked(allowOpenDoors, captureBreakability);
         if (this.captureEnabled && player != null) {
             captureAroundLocked(world, player, this.viewRadiusChunks, this.viewCaptureBudgetNanos,
@@ -481,7 +482,7 @@ public final class WorldCacheService implements ChunkExplorationView {
             throw new NullPointerException("world");
         }
         ensureSessionLocked(world);
-        boolean captureBreakability = PathingConfig.allowBreak;
+        boolean captureBreakability = PathingConfig.allowBreak || BuildPathingConfig.allowBreak;
         ensurePackedOptionsLocked(allowOpenDoors, captureBreakability);
         if (this.captureEnabled && player != null && maxChunks > 0) {
             captureAroundLocked(world, player, radiusChunks, captureBudgetNanos, maxChunks,
@@ -496,8 +497,18 @@ public final class WorldCacheService implements ChunkExplorationView {
      */
     public synchronized SearchInputs captureForSearch(ClientPlayerEntity player, ClientWorld world,
                                                       boolean allowOpenDoors) {
+        return captureForSearch(player, world, allowOpenDoors, stack -> true);
+    }
+
+    /**
+     * {@link #captureForSearch(ClientPlayerEntity, ClientWorld, boolean)} 的重载：
+     * 用自定义过滤统计可放置方块（挖矿时排除当前目标资源掉落物）。
+     */
+    public synchronized SearchInputs captureForSearch(ClientPlayerEntity player, ClientWorld world,
+                                                      boolean allowOpenDoors,
+                                                      java.util.function.Predicate<net.minecraft.item.ItemStack> throwawayAllowed) {
         CachedPathWorldView view = viewForSearch(player, world, allowOpenDoors);
-        CalculationContext context = CalculationContext.capture(world, player);
+        CalculationContext context = CalculationContext.capture(world, player, throwawayAllowed);
         return new SearchInputs(view, context);
     }
 

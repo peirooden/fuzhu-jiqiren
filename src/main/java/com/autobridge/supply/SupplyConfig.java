@@ -1,6 +1,8 @@
 package com.autobridge.supply;
 
+import com.autobridge.core.WorldScope;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.Item;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.Identifier;
@@ -20,15 +22,19 @@ import java.util.Properties;
 import java.util.Set;
 
 /**
- * 自动补给模块的独立配置（config/autobridge_supply.properties）。
+ * 自动补给模块的配置。
  *
- * <p>包含：标记过的补给箱列表（按维度+坐标）与补给清单（物品 + 目标数量）。
- * 首次补给任务是“手动发起”的一次性任务；清单只用来计算每次要拿/合成多少。</p>
+ * <p>补给清单与“是否在地图显示标记”属于全局设置，保存在
+ * {@code config/autobridge_supply.properties}；已标记补给箱属于具体存档/服务器，
+ * 按 {@link WorldScope} 保存到 {@code config/autobridge_supply/<serverId>/<worldId>/supply.properties}，
+ * 切换世界时自动卸载旧存档的箱子列表并加载新存档的箱子列表，避免跨存档串标记。</p>
  */
 public final class SupplyConfig {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("AutoBridge Supply");
-    private static final String FILE_NAME = "autobridge_supply.properties";
+    private static final String LEGACY_FILE_NAME = "autobridge_supply.properties";
+    private static final String WORLD_DIR_NAME = "autobridge_supply";
+    private static final String WORLD_CHESTS_FILE = "supply.properties";
 
     public static final int MIN_COUNT = 1;
     public static final int MAX_COUNT = 9999;
@@ -53,25 +59,45 @@ public final class SupplyConfig {
     public record SupplyItem(Item item, int count) {
     }
 
+    /** 当前世界作用域内已标记的补给箱。 */
     public static final List<SupplyChest> CHESTS = new ArrayList<>();
+    /** 全局补给清单。 */
     public static final List<SupplyItem> ITEMS = new ArrayList<>();
 
     /** 地图上是否显示已标记补给箱及名称标签。 */
     public static boolean showMapMarkers = true;
 
+    private static String activeWorldKey = "";
+
     private SupplyConfig() {
     }
 
-    private static Path configPath() {
-        return FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
+    private static Path legacyPath() {
+        return FabricLoader.getInstance().getConfigDir().resolve(LEGACY_FILE_NAME);
     }
 
+    private static Path worldRoot() {
+        return FabricLoader.getInstance().getConfigDir().resolve(WORLD_DIR_NAME);
+    }
+
+    private static Path worldChestsPath(String worldKey) {
+        return WorldScope.resolveWorldFile(worldRoot(), worldKey, WORLD_CHESTS_FILE);
+    }
+
+    public static String activeWorldKey() {
+        return activeWorldKey;
+    }
+
+    /** 重新读取全局设置并同步到当前世界对应的箱子列表。 */
     public static void load() {
-        CHESTS.clear();
-        ITEMS.clear();
-        Path path = configPath();
+        loadGlobal();
+        syncWorld(MinecraftClient.getInstance());
+    }
+
+    private static void loadGlobal() {
+        Path path = legacyPath();
         if (!Files.exists(path)) {
-            save();
+            saveGlobal();
             return;
         }
         Properties props = new Properties();
@@ -81,14 +107,77 @@ public final class SupplyConfig {
             LOGGER.warn("[AutoBridge Supply] failed to read supply config: {}", e.toString());
             return;
         }
-        parseChests(props.getProperty("chests", ""));
+        ITEMS.clear();
         parseItems(props.getProperty("items", ""));
         showMapMarkers = readBool(props, "showMapMarkers", showMapMarkers);
-        LOGGER.info("[AutoBridge Supply] supply config loaded: chests={} items={} mapMarkers={}",
-                CHESTS.size(), ITEMS.size(), showMapMarkers);
+        LOGGER.info("[AutoBridge Supply] global config loaded: items={} mapMarkers={}",
+                ITEMS.size(), showMapMarkers);
+    }
+
+    /** 客户端 tick 调用：检测存档/服务器切换并按世界重新加载标记箱。 */
+    public static void tick(MinecraftClient client) {
+        syncWorld(client);
+    }
+
+    /** 世界作用域变化时：先切换库存缓存，再加载新世界的标记箱子。 */
+    public static void syncWorld(MinecraftClient client) {
+        String key = WorldScope.currentKey(client);
+        if (key.equals(activeWorldKey)) {
+            return;
+        }
+        SupplyChestCache.switchWorld(key);
+        activeWorldKey = key;
+        CHESTS.clear();
+        if (!key.isEmpty()) {
+            CHESTS.addAll(readChests(worldChestsPath(key)));
+        }
+        LOGGER.info("[AutoBridge Supply] world scope switched: key={} chests={}", key, CHESTS.size());
+    }
+
+    private static List<SupplyChest> readChests(Path path) {
+        List<SupplyChest> result = new ArrayList<>();
+        if (path == null || !Files.exists(path)) {
+            return result;
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(path)) {
+            props.load(in);
+        } catch (IOException e) {
+            LOGGER.warn("[AutoBridge Supply] failed to read world supply config {}: {}",
+                    path, e.toString());
+            return result;
+        }
+        parseChests(props.getProperty("chests", ""), result);
+        return result;
     }
 
     public static void save() {
+        saveGlobal();
+        saveChests();
+    }
+
+    private static void saveGlobal() {
+        Properties props = new Properties();
+        StringBuilder items = new StringBuilder();
+        for (SupplyItem item : ITEMS) {
+            if (items.length() > 0) {
+                items.append(';');
+            }
+            items.append(Registries.ITEM.getId(item.item())).append('=').append(item.count());
+        }
+        props.setProperty("items", items.toString());
+        props.setProperty("showMapMarkers", String.valueOf(showMapMarkers));
+        writeProps(legacyPath(), props, "AutoBridge Special - auto supply wishlist");
+    }
+
+    private static void saveChests() {
+        if (activeWorldKey.isEmpty()) {
+            return;
+        }
+        Path path = worldChestsPath(activeWorldKey);
+        if (path == null) {
+            return;
+        }
         Properties props = new Properties();
         StringBuilder chests = new StringBuilder();
         for (SupplyChest chest : CHESTS) {
@@ -101,24 +190,25 @@ public final class SupplyConfig {
                     .append('|').append(chest.label() == null ? "" : chest.label())
                     .append('|').append(chest.baseName() == null ? "" : chest.baseName());
         }
-        StringBuilder items = new StringBuilder();
-        for (SupplyItem item : ITEMS) {
-            if (items.length() > 0) {
-                items.append(';');
-            }
-            items.append(Registries.ITEM.getId(item.item())).append('=').append(item.count());
-        }
         props.setProperty("chests", chests.toString());
-        props.setProperty("items", items.toString());
-        props.setProperty("showMapMarkers", String.valueOf(showMapMarkers));
-        try (OutputStream out = Files.newOutputStream(configPath())) {
-            props.store(out, "AutoBridge Special - auto supply chests and wishlist");
+        props.setProperty("world", activeWorldKey);
+        writeProps(path, props, "AutoBridge Special - supply chests for this world");
+    }
+
+    private static void writeProps(Path path, Properties props, String comment) {
+        try {
+            if (path.getParent() != null) {
+                Files.createDirectories(path.getParent());
+            }
+            try (OutputStream out = Files.newOutputStream(path)) {
+                props.store(out, comment);
+            }
         } catch (IOException e) {
-            LOGGER.warn("[AutoBridge Supply] failed to write supply config: {}", e.toString());
+            LOGGER.warn("[AutoBridge Supply] failed to write {}: {}", path, e.toString());
         }
     }
 
-    private static void parseChests(String raw) {
+    private static void parseChests(String raw, List<SupplyChest> out) {
         if (raw == null || raw.isBlank()) {
             return;
         }
@@ -145,7 +235,7 @@ public final class SupplyConfig {
                 int z = Integer.parseInt(xyz[2].trim());
                 String key = dim + "|" + x + "," + y + "," + z;
                 if (seen.add(key)) {
-                    CHESTS.add(new SupplyChest(dim, new BlockPos(x, y, z), label, baseName));
+                    out.add(new SupplyChest(dim, new BlockPos(x, y, z), label, baseName));
                 }
             } catch (NumberFormatException ignored) {
             }
@@ -188,6 +278,7 @@ public final class SupplyConfig {
         if (dimension == null || pos == null) {
             return false;
         }
+        syncWorld(MinecraftClient.getInstance());
         BlockPos immutable = pos.toImmutable();
         for (SupplyChest chest : CHESTS) {
             if (chest.dimension().equals(dimension) && chest.pos().equals(immutable)) {

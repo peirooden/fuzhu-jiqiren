@@ -18,6 +18,8 @@ public final class SupplyMapMarkers {
             @Override
             public List<MapMarkerRegistry.Marker> markers(String dimension) {
                 List<MapMarkerRegistry.Marker> out = new ArrayList<>();
+                MinecraftClient client = MinecraftClient.getInstance();
+                SupplyConfig.tick(client);
                 if (!SupplyConfig.showMapMarkers) {
                     return out;
                 }

@@ -8,6 +8,7 @@ import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.component.type.ItemEnchantmentsComponent;
 import net.minecraft.enchantment.Enchantment;
 import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.player.PlayerInventory;
@@ -36,18 +37,39 @@ public final class FrozenToolSet {
     /** 与 {@code PathBlockRules} 的挖掘上限保持一致，避免黑曜石等给出天文数字。 */
     public static final double MAX_BREAK_TICKS = 2000.0D;
 
-    private static final FrozenToolSet EMPTY = new FrozenToolSet(new Entry[9], 1.0D);
+    private static final FrozenToolSet EMPTY = new FrozenToolSet(new Entry[9], 1.0D,
+            true, false, 1.0D, 0.2D);
 
     /** 每个快捷栏槽位的冻结条目（空槽为 {@code null}）。 */
     private final Entry[] entries;
 
-    /** 急迫/挖掘疲劳合并后的药水倍率（>= 0）。 */
+    /** 潮涌能量/急迫（取最大等级）与挖掘疲劳合并后的状态效果倍率（>= 0）。 */
     private final double digSpeedMultiplier;
 
-    private FrozenToolSet(Entry[] entries, double digSpeedMultiplier) {
+    /** 捕获时是否接触地面（原版 !onGround 时挖掘速度再除以 5）。 */
+    private final boolean onGround;
+
+    /** 捕获时玩家眼睛是否浸入水中（原版只按眼睛位置判定水下减速）。 */
+    private final boolean eyeUnderwater;
+
+    /** 捕获时 block_break_speed 属性值（默认 1.0）。 */
+    private final double blockBreakSpeed;
+
+    /** 捕获时 submerged_mining_speed 属性值（默认 0.2；Aqua Affinity 时为 1.0）。 */
+    private final double submergedMiningSpeed;
+
+    private FrozenToolSet(Entry[] entries, double digSpeedMultiplier,
+                          boolean onGround, boolean eyeUnderwater,
+                          double blockBreakSpeed, double submergedMiningSpeed) {
         this.entries = entries;
-        this.digSpeedMultiplier = Double.isFinite(digSpeedMultiplier) && digSpeedMultiplier > 0.0D
+        this.digSpeedMultiplier = Double.isFinite(digSpeedMultiplier) && digSpeedMultiplier >= 0.0D
                 ? digSpeedMultiplier : 1.0D;
+        this.onGround = onGround;
+        this.eyeUnderwater = eyeUnderwater;
+        this.blockBreakSpeed = Double.isFinite(blockBreakSpeed) && blockBreakSpeed >= 0.0D
+                ? blockBreakSpeed : 1.0D;
+        this.submergedMiningSpeed = Double.isFinite(submergedMiningSpeed) && submergedMiningSpeed >= 0.0D
+                ? submergedMiningSpeed : 0.2D;
     }
 
     /** 空工具集（等同于空手）。 */
@@ -62,6 +84,49 @@ public final class FrozenToolSet {
         if (player == null) {
             return EMPTY;
         }
+        int aquaAffinity = 0;
+        EquipmentSlot[] armorSlots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+        for (EquipmentSlot slot : armorSlots) {
+            ItemStack stack = player.getEquippedStack(slot);
+            aquaAffinity = Math.max(aquaAffinity, getEnchantLevel(stack, Enchantments.AQUA_AFFINITY));
+        }
+        double blockBreakSpeed = 1.0D;
+        double submergedMiningSpeed = 0.2D;
+        try {
+            double value = player.getAttributeValue(net.minecraft.entity.attribute.EntityAttributes.PLAYER_BLOCK_BREAK_SPEED);
+            if (Double.isFinite(value) && value >= 0.0D) {
+                blockBreakSpeed = value;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            double value = player.getAttributeValue(net.minecraft.entity.attribute.EntityAttributes.PLAYER_SUBMERGED_MINING_SPEED);
+            if (Double.isFinite(value) && value >= 0.0D) {
+                submergedMiningSpeed = value;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (aquaAffinity > 0) {
+            submergedMiningSpeed = Math.max(submergedMiningSpeed, 1.0D);
+        }
+        return capture(player, aquaAffinity, player.isOnGround(), player.isSubmergedInWater(),
+                blockBreakSpeed, submergedMiningSpeed);
+    }
+
+    /**
+     * 完整捕获：工具栏、状态效果倍率以及玩家环境（是否落地/眼睛是否泡水/属性）一并冻结。
+     */
+    public static FrozenToolSet capture(ClientPlayerEntity player, int aquaAffinityLevel,
+                                        boolean onGround, boolean eyeUnderwater,
+                                        double blockBreakSpeed, double submergedMiningSpeed) {
+        if (player == null) {
+            return EMPTY;
+        }
+        double effectiveSubmerged = Double.isFinite(submergedMiningSpeed) && submergedMiningSpeed >= 0.0D
+                ? submergedMiningSpeed : 0.2D;
+        if (aquaAffinityLevel > 0) {
+            effectiveSubmerged = Math.max(effectiveSubmerged, 1.0D);
+        }
         Entry[] entries = new Entry[9];
         PlayerInventory inv = player.getInventory();
         int hotbarSize = Math.min(9, inv.main.size());
@@ -75,7 +140,8 @@ public final class FrozenToolSet {
                     getEnchantLevel(copy, Enchantments.EFFICIENCY),
                     getEnchantLevel(copy, Enchantments.SILK_TOUCH) > 0);
         }
-        return new FrozenToolSet(entries, potionMultiplier(player));
+        return new FrozenToolSet(entries, potionMultiplier(player), onGround, eyeUnderwater,
+                blockBreakSpeed, effectiveSubmerged);
     }
 
     /**
@@ -99,7 +165,7 @@ public final class FrozenToolSet {
                         getEnchantLevel(copy, Enchantments.SILK_TOUCH) > 0);
             }
         }
-        return new FrozenToolSet(entries, digSpeedMultiplier);
+        return new FrozenToolSet(entries, digSpeedMultiplier, true, false, 1.0D, 0.2D);
     }
 
     /** 捕获时的急迫/挖掘疲劳倍率。 */
@@ -123,14 +189,14 @@ public final class FrozenToolSet {
         if (hardness <= 0.0D) {
             return -1; // 硬度 0（瞬间破坏）或 < 0（不可破坏）：工具不再重要
         }
-        double best = bareHandDelta(state, hardness);
+        double best = bareHandDelta(state, hardness, false, 1.0D, true, 1.0D);
         int bestSlot = -1;
         for (int i = 0; i < this.entries.length; i++) {
             Entry entry = this.entries[i];
             if (entry == null) {
                 continue;
             }
-            double delta = this.entryDelta(entry, state, hardness);
+            double delta = this.entryDelta(entry, state, hardness, false, 1.0D, true, 1.0D);
             if (delta > best + 1.0E-12D) {
                 best = delta;
                 bestSlot = i;
@@ -141,17 +207,25 @@ public final class FrozenToolSet {
 
     /**
      * 最佳工具对该方块每 tick 的破坏进度（原版 {@code calcBlockBreakingDelta} 的 delta，越大越快）。
+     * 使用捕获时冻结的状态效果、眼睛是否泡水、是否落地与属性值；
      * 不可破坏（硬度 &lt; 0）返回 {@code -1}；硬度为 0 返回 {@link Double#POSITIVE_INFINITY}。
      */
     public double getBestDelta(BlockState state) {
-        return getBestDelta(state, false, true);
+        return computeBestDelta(state, this.eyeUnderwater, this.submergedMiningSpeed,
+                this.onGround, this.blockBreakSpeed);
     }
 
     /**
-     * 同上，但可指定是否处于水下以及是否有水下速掘（Aqua Affinity）。
-     * 原版在水下且无该附魔时速度除以 5。
+     * 兼容旧接口：显式指定是否水下及是否有水下速掘（其余环境取捕获值）。
+     * 原版公式：眼睛在水下且无 Aqua Affinity 时乘 submerged_mining_speed（默认 0.2）。
      */
     public double getBestDelta(BlockState state, boolean underwater, boolean hasAquaAffinity) {
+        double submerged = underwater ? (hasAquaAffinity ? 1.0D : 0.2D) : 1.0D;
+        return computeBestDelta(state, underwater, submerged, this.onGround, this.blockBreakSpeed);
+    }
+
+    private double computeBestDelta(BlockState state, boolean underwater, double submergedSpeed,
+                                    boolean onGround, double blockBreakSpeed) {
         if (state == null) {
             return -1.0D;
         }
@@ -162,35 +236,36 @@ public final class FrozenToolSet {
         if (hardness == 0.0D) {
             return Double.POSITIVE_INFINITY;
         }
-        double best = bareHandDelta(state, hardness);
+        double best = bareHandDelta(state, hardness, underwater, submergedSpeed, onGround, blockBreakSpeed);
         for (Entry entry : this.entries) {
             if (entry == null) {
                 continue;
             }
-            double delta = this.entryDelta(entry, state, hardness);
+            double delta = this.entryDelta(entry, state, hardness,
+                    underwater, submergedSpeed, onGround, blockBreakSpeed);
             if (delta > best) {
                 best = delta;
             }
-        }
-        if (underwater && !hasAquaAffinity) {
-            best /= 5.0D;
         }
         return best;
     }
 
     /**
      * 挖掉该方块需要的 tick 数（{@code ceil(1 / delta)}，上限 {@value #MAX_BREAK_TICKS}）；
-     * 不可破坏返回 {@code -1}，硬度 0 或瞬间破坏返回 {@code 1}。
+     * 默认使用捕获时冻结的完整玩家状态；不可破坏返回 {@code -1}，硬度 0 或瞬间破坏返回 {@code 1}。
      */
     public double miningTicks(BlockState state) {
-        return miningTicks(state, false, true);
+        return miningTicksFromDelta(getBestDelta(state));
     }
 
     /**
-     * 同上；{@code underwater && !hasAquaAffinity} 时按原版增加 5 倍耗时。
+     * 兼容旧接口：显式指定水下/水下速掘覆盖，其余环境（落地、属性、状态效果）取捕获值。
      */
     public double miningTicks(BlockState state, boolean underwater, boolean hasAquaAffinity) {
-        double delta = getBestDelta(state, underwater, hasAquaAffinity);
+        return miningTicksFromDelta(getBestDelta(state, underwater, hasAquaAffinity));
+    }
+
+    private static double miningTicksFromDelta(double delta) {
         if (delta < 0.0D) {
             return -1.0D;
         }
@@ -207,13 +282,31 @@ public final class FrozenToolSet {
         return Math.min(ticks, MAX_BREAK_TICKS);
     }
 
-    private double bareHandDelta(BlockState state, double hardness) {
-        double speed = 1.0D * this.digSpeedMultiplier;
+    /** 按原版 {@code PlayerEntity.getBlockBreakingSpeed} 顺序应用环境倍率（效率已在调用前处理）。 */
+    private double applyEnvironment(double speed, boolean underwater, double submergedSpeed,
+                                    boolean onGround, double blockBreakSpeed) {
+        speed *= this.digSpeedMultiplier; // 急迫/潮涌能量 -> 挖掘疲劳
+        speed *= blockBreakSpeed;         // player.block_break_speed
+        if (underwater) {
+            speed *= submergedSpeed;      // player.submerged_mining_speed（Aqua Affinity 已反映为 1）
+        }
+        if (!onGround) {
+            speed /= 5.0D;                // 原版 !onGround：/= 5.0F
+        }
+        return speed;
+    }
+
+    private double bareHandDelta(BlockState state, double hardness,
+                                 boolean underwater, double submergedSpeed,
+                                 boolean onGround, double blockBreakSpeed) {
+        double speed = applyEnvironment(1.0D, underwater, submergedSpeed, onGround, blockBreakSpeed);
         boolean harvest = !state.isToolRequired();
         return speed / hardness / (harvest ? 30.0D : 100.0D);
     }
 
-    private double entryDelta(Entry entry, BlockState state, double hardness) {
+    private double entryDelta(Entry entry, BlockState state, double hardness,
+                              boolean underwater, double submergedSpeed,
+                              boolean onGround, double blockBreakSpeed) {
         double speed = entry.stack.getMiningSpeedMultiplier(state);
         if (!Double.isFinite(speed)) {
             return 0.0D;
@@ -221,7 +314,7 @@ public final class FrozenToolSet {
         if (speed > 1.0D && entry.efficiencyLevel > 0) {
             speed += (double) entry.efficiencyLevel * (double) entry.efficiencyLevel + 1.0D;
         }
-        speed *= this.digSpeedMultiplier;
+        speed = applyEnvironment(speed, underwater, submergedSpeed, onGround, blockBreakSpeed);
         boolean harvest = !state.isToolRequired() || entry.stack.isSuitableFor(state);
         return speed / hardness / (harvest ? 30.0D : 100.0D);
     }
@@ -263,21 +356,33 @@ public final class FrozenToolSet {
     }
 
     private static double potionMultiplier(ClientPlayerEntity player) {
+        if (player == null) {
+            return 1.0D;
+        }
         double multiplier = 1.0D;
-        StatusEffectInstance haste = player.hasStatusEffect(StatusEffects.HASTE)
-                ? player.getStatusEffect(StatusEffects.HASTE) : null;
-        if (haste != null) {
-            multiplier *= 1.0D + (haste.getAmplifier() + 1) * 0.2D;
+        int hasteAmplifier = -1;
+        if (player.hasStatusEffect(StatusEffects.HASTE)) {
+            hasteAmplifier = Math.max(hasteAmplifier,
+                    player.getStatusEffect(StatusEffects.HASTE).getAmplifier());
+        }
+        if (player.hasStatusEffect(StatusEffects.CONDUIT_POWER)) {
+            hasteAmplifier = Math.max(hasteAmplifier,
+                    player.getStatusEffect(StatusEffects.CONDUIT_POWER).getAmplifier());
+        }
+        if (hasteAmplifier >= 0) {
+            // 原版 StatusEffectUtil.hasHaste/getHasteAmplifier：急迫与潮涌能量取最大等级
+            multiplier *= 1.0D + (hasteAmplifier + 1) * 0.2D;
         }
         StatusEffectInstance fatigue = player.hasStatusEffect(StatusEffects.MINING_FATIGUE)
                 ? player.getStatusEffect(StatusEffects.MINING_FATIGUE) : null;
         if (fatigue != null) {
-            switch (fatigue.getAmplifier()) {
-                case 0 -> multiplier *= 0.3D;
-                case 1 -> multiplier *= 0.09D;
-                case 2 -> multiplier *= 0.0027D;
-                default -> multiplier *= 0.00081D;
-            }
+            // 与 1.21.1 PlayerEntity.getBlockBreakingSpeed 的 tableswitch 一致
+            multiplier *= switch (fatigue.getAmplifier()) {
+                case 0 -> 0.3D;
+                case 1 -> 0.09D;
+                case 2 -> 0.0027D;
+                default -> 8.1E-4D;
+            };
         }
         return multiplier;
     }
@@ -292,7 +397,12 @@ public final class FrozenToolSet {
                         ? " eff" + entry.efficiencyLevel : "") + (entry.silkTouch ? " silk" : ""));
             }
         }
-        return "FrozenToolSet{slots=" + parts + ", digSpeedMultiplier=" + this.digSpeedMultiplier + "}";
+        return "FrozenToolSet{slots=" + parts
+                + ", digSpeedMultiplier=" + this.digSpeedMultiplier
+                + ", onGround=" + this.onGround
+                + ", eyeUnderwater=" + this.eyeUnderwater
+                + ", blockBreakSpeed=" + this.blockBreakSpeed
+                + ", submergedMiningSpeed=" + this.submergedMiningSpeed + "}";
     }
 
     private static final class Entry {

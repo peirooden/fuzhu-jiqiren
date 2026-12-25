@@ -3,6 +3,7 @@ package com.autobridge.path.search;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.autobridge.config.PathingConfig;
 import com.autobridge.path.cost.CalculationContext;
 
 import net.minecraft.util.math.BlockPos;
@@ -13,29 +14,20 @@ import com.autobridge.path.model.PathWorldView;
 /**
  * A* 搜索的对外门面。
  *
- * <h2>本次重构做了什么</h2>
- * 原来的 {@code PathSearch} 是一个约 1700 行的单体类，里面混着 A* 本体、
- * Baritone 的各项特例、{@code PathFavoring}（偏好旧路径）、{@code MoveRiskMemory}
- * （跨搜索的失败记忆）、7 系数部分路径选择，以及 7 个逐层委托的构造器重载。
- *
- * <p>搜索实体现在搬到了 {@link PurePathSearch}，本类只做三件事：
+ * <p>搜索实体在 {@link PurePathSearch}，本类只负责：
  * <ol>
- *   <li>保留原有构造器签名与公共 API（{@link #step} / {@link #Status} / {@link #Result}），
- *       使 {@code PathController}、{@code AsyncPathSearch} 与执行层无需改动；</li>
- *   <li>把十几个构造参数翻译成一个 {@link PurePathSearch.Options}；</li>
- *   <li>对已被移除的能力给出明确说明，而不是留下静默失效的死参数。</li>
+ *   <li>接收调用方给出的 {@link PurePathSearch.Options} 或从 {@code CalculationContext}
+ *       派生开关，并应用起终点走廊裁剪（near 24 → wide 56 → 不裁剪 三级回退）与时间预算；</li>
+ *   <li>对外提供稳定的 {@link #step} / {@link #Status} / {@link #Result} API，
+ *       必要时在多个走廊阶段之间共享剩余节点数与时间预算；</li>
+ *   <li>把 {@link PurePathSearch.Result} 包装为 {@link Result} 返回。</li>
  * </ol>
  *
- * <h2>被移除的能力（有意为之）</h2>
- * <ul>
- *   <li><b>偏好上一路径</b>：给上一条路径打代价折扣，会让启发式不可采纳，
- *       并使搜索结果依赖历史。已移除，相关参数保留源码兼容但不再起作用。</li>
- *   <li><b>失败记忆</b>：{@code MoveRiskMemory} 在放置/跑酷失败时累加惩罚，
- *       使同一坐标的搜索结果随时间变化、无法复现。搜索不再读取它
- *       （执行层仍会记录，便于将来单独评估）。</li>
- *   <li><b>7 系数部分路径</b>：改为「已找到的、启发式最小的节点」，
- *       见 {@link PurePathSearch} 的 {@code trackBest}。</li>
- * </ul>
+ * <p>旧的逐层布尔构造器重载与跨搜索失败记忆（{@code MoveRiskMemory}）参数已移除；
+ * 当前保留 {@code PathController} 实际使用的入口。偏好上一路径改为通过
+ * {@link PurePathSearch.Options#previousPath()} 传入单次搜索的不可变快照（不读全局可变状态）。
+ * 走廊裁剪开关由调用方显式传入（{@code corridorPruning}），本类不再读取任何全局配置开关。
+ * 部分路径选择使用「已找到的、启发式最小的节点」（见 {@link PurePathSearch} 的 {@code trackBest}）。
  */
 public final class PathSearch {
 
@@ -60,6 +52,9 @@ public final class PathSearch {
         /** 路径坐标，从起点开始。 */
         public final List<BlockPos> positions;
 
+        /** 路径边 Movement 对象（长度 = positions.size()-1；旧路径来源可能为空）。 */
+        public final List<com.autobridge.path.movement.Movement> movements;
+
         /** 本次搜索已展开的节点数。 */
         public final int nodesExpanded;
 
@@ -77,6 +72,7 @@ public final class PathSearch {
             this.success = inner.isSuccess();
             this.partial = inner.isPartial();
             this.positions = inner.getPositions();
+            this.movements = inner.getMovements();
             this.nodesExpanded = nodesExpanded;
             this.reason = inner.getReason();
         }
@@ -84,6 +80,7 @@ public final class PathSearch {
         public boolean isSuccess() { return this.success; }
         public boolean isPartial() { return this.partial; }
         public List<BlockPos> getPositions() { return this.positions; }
+        public List<com.autobridge.path.movement.Movement> getMovements() { return this.movements; }
         public int getNodesExpanded() { return this.nodesExpanded; }
         public String getReason() { return this.reason; }
         public boolean hasCosts() { return this.inner.hasCosts(); }
@@ -109,6 +106,10 @@ public final class PathSearch {
     private final CalculationContext context;
     private final PurePathSearch.Options baseOptions;
     private final List<PurePathSearch.Corridor> corridorStages;
+    /** 整个 PathSearch（含走廊各阶段）共享的时间预算与起始时刻。 */
+    private final long searchStartNanos;
+    private final long primaryTimeoutNanos;
+    private final long failureTimeoutNanos;
     private PurePathSearch search;
     private int corridorStage;
     private int completedNodes;
@@ -118,149 +119,100 @@ public final class PathSearch {
     private Status status = Status.RUNNING;
 
     // ================================================================
-    // 构造：保留旧签名的全部入口，全部转发到唯一的真正构造
+    // 构造
     // ================================================================
 
+    /**
+     * 带显式时间预算的 Options + 走廊目标构造器（挖矿专用的快速/完整 A* 使用）。
+     *
+     * @param corridorPruning 是否启用起终点走廊裁剪（调用方显式传入，本类不读全局配置）
+     */
     public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal) {
-        this(world, start, goal, allowDiagonal, false, false, false,
-                false, false, false, false, false, false, maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak) {
-        this(world, start, goal, allowDiagonal, false, allowPlace, allowBreak,
-                false, false, false, false, false, false, maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend) {
-        this(world, start, goal, allowDiagonal, false, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, false, false, false,
-                maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend,
-                      boolean canSprint) {
-        this(world, start, goal, allowDiagonal, false, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, false, false, canSprint,
-                maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend,
-                      boolean canSprint, boolean allowClimb) {
-        this(world, start, goal, allowDiagonal, false, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, allowClimb, false, canSprint,
-                maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend,
-                      boolean canSprint, boolean allowClimb, boolean allowDiagonalVertical) {
-        this(world, start, goal, allowDiagonal, allowDiagonalVertical, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, allowClimb, false, canSprint,
-                maxNodes, maxFallHeight, null);
-    }
-
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend,
-                      boolean canSprint, boolean allowClimb, boolean allowDiagonalVertical,
-                      boolean allowSwimming) {
-        this(world, start, goal, allowDiagonal, allowDiagonalVertical, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, allowClimb, allowSwimming,
-                canSprint, maxNodes, maxFallHeight, null);
-    }
-
-    /** 带上下文的 15 参构造。 */
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, boolean allowDiagonal,
-                      boolean allowPlace, boolean allowBreak,
-                      boolean allowDownward, boolean allowParkour, boolean allowParkourAscend,
-                      boolean canSprint, boolean allowClimb, boolean allowDiagonalVertical,
-                      boolean allowSwimming, CalculationContext context) {
-        this(world, start, goal, allowDiagonal, allowDiagonalVertical, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, allowClimb, allowSwimming,
-                canSprint, maxNodes, maxFallHeight, context);
-    }
-
-    /** 直接使用调用方给定的搜索选项（挖矿专用快速搜索 / 回退完整 A* 使用）。 */
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      PurePathSearch.Options options, CalculationContext context) {
-        this(world, start, goal, options, context, List.of());
-    }
-
-    /** 从上下文直接派生全部开关（不做走廊裁剪，兼容旧调用）。 */
-    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                      int maxNodes, int maxFallHeight, CalculationContext context) {
-        this(world, start, goal, maxNodes, maxFallHeight, context, null);
+                      PurePathSearch.Options options, CalculationContext context,
+                      BlockPos corridorTarget, boolean corridorPruning,
+                      long primaryTimeoutMs, long failureTimeoutMs) {
+        this(world, start, goal, options, context, List.of(),
+                corridorTarget, corridorPruning, primaryTimeoutMs, failureTimeoutMs);
     }
 
     /**
-     * 从上下文派生全部开关，并在 {@code corridorTarget != null} 时启用起终点走廊裁剪：
-     * 窄走廊（24 格）→ 宽走廊（56 格）→ 不裁剪 三级自动放宽。
+     * 带显式时间预算与上一路径偏好快照的 Options 构造器（挖矿专用的快速/完整 A* 使用）。
+     */
+    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
+                      PurePathSearch.Options options, CalculationContext context,
+                      List<BlockPos> previousPath, BlockPos corridorTarget, boolean corridorPruning,
+                      long primaryTimeoutMs, long failureTimeoutMs) {
+        this(world, start, goal,
+                applyPreviousPath(options, previousPath),
+                context,
+                corridorPruning ? buildCorridorStages(start, corridorTarget) : List.of(),
+                explicitTimeoutNanos(primaryTimeoutMs, PathingConfig.DEFAULT_PRIMARY_TIMEOUT_MS),
+                explicitTimeoutNanos(failureTimeoutMs, PathingConfig.DEFAULT_FAILURE_TIMEOUT_MS));
+    }
+
+    /**
+     * 从上下文派生开关 + 显式时间预算构造器（普通寻路/建筑/预规划 plan-ahead 使用）。
+     *
+     * @param corridorPruning 是否启用起终点走廊裁剪（调用方显式传入，本类不读全局配置）
      */
     public PathSearch(PathWorldView world, BlockPos start, Goal goal,
                       int maxNodes, int maxFallHeight, CalculationContext context,
-                      BlockPos corridorTarget) {
-        this(world, start, goal,
-                context == null || context.options().allowDiagonal(),
-                context == null || context.options().allowDiagonalVertical(),
-                context == null || context.options().allowPlace(),
-                context == null || context.options().allowBreak(),
-                context == null || context.options().allowDownward(),
-                context == null || context.options().allowParkour(),
-                context == null || context.options().allowParkourAscend(),
-                context == null || context.options().allowClimb(),
-                context == null || (context.options().allowSwimming() && context.canSprint()),
-                context != null && context.canSprint(),
-                maxNodes, maxFallHeight, context, corridorTarget);
-    }
-
-    /** 旧签名私有构造：不做走廊裁剪。 */
-    private PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                       boolean allowDiagonal, boolean allowDiagonalVertical,
-                       boolean allowPlace, boolean allowBreak, boolean allowDownward,
-                       boolean allowParkour, boolean allowParkourAscend, boolean allowClimb,
-                       boolean allowSwimming, boolean canSprint,
-                       int maxNodes, int maxFallHeight, CalculationContext context) {
-        this(world, start, goal, allowDiagonal, allowDiagonalVertical, allowPlace, allowBreak,
-                allowDownward, allowParkour, allowParkourAscend, allowClimb, allowSwimming,
-                canSprint, maxNodes, maxFallHeight, context, null);
+                      BlockPos corridorTarget, boolean corridorPruning,
+                      long primaryTimeoutMs, long failureTimeoutMs) {
+        this(world, start, goal, maxNodes, maxFallHeight, context, List.of(),
+                corridorTarget, corridorPruning, primaryTimeoutMs, failureTimeoutMs, false);
     }
 
     /**
-     * 真正构造：把开关装进 {@link PurePathSearch.Options}，并建立走廊逐级放宽的阶段。
+     * 从上下文派生开关 + 显式时间预算 + 上一路径偏好快照构造器（普通寻路/建筑/预规划使用）。
      */
-    private PathSearch(PathWorldView world, BlockPos start, Goal goal,
-                       boolean allowDiagonal, boolean allowDiagonalVertical,
-                       boolean allowPlace, boolean allowBreak, boolean allowDownward,
-                       boolean allowParkour, boolean allowParkourAscend, boolean allowClimb,
-                       boolean allowSwimming, boolean canSprint,
-                       int maxNodes, int maxFallHeight, CalculationContext context,
-                       BlockPos corridorTarget) {
+    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
+                      int maxNodes, int maxFallHeight, CalculationContext context,
+                      List<BlockPos> previousPath, BlockPos corridorTarget, boolean corridorPruning,
+                      long primaryTimeoutMs, long failureTimeoutMs) {
+        this(world, start, goal, maxNodes, maxFallHeight, context, previousPath,
+                corridorTarget, corridorPruning, primaryTimeoutMs, failureTimeoutMs, false);
+    }
+
+    /**
+     * 带冻结地表寻路开关的完整构造器（地图“寻路到地表”使用）。
+     */
+    public PathSearch(PathWorldView world, BlockPos start, Goal goal,
+                      int maxNodes, int maxFallHeight, CalculationContext context,
+                      List<BlockPos> previousPath, BlockPos corridorTarget, boolean corridorPruning,
+                      long primaryTimeoutMs, long failureTimeoutMs, boolean surfaceNavigation) {
         this(world, start, goal,
-                buildOptions(allowDiagonal, allowDiagonalVertical, allowPlace, allowBreak,
-                        allowDownward, allowParkour, allowParkourAscend, allowClimb,
-                        allowSwimming, canSprint, maxNodes, maxFallHeight, context),
-                context, buildCorridorStages(start, corridorTarget));
+                buildOptions(
+                        context == null || context.options().allowDiagonal(),
+                        context == null || context.options().allowDiagonalVertical(),
+                        context == null || context.options().allowPlace(),
+                        context == null || context.options().allowBreak(),
+                        context == null || context.options().allowDownward(),
+                        context == null || context.options().allowParkour(),
+                        context == null || context.options().allowParkourAscend(),
+                        context == null || context.options().allowClimb(),
+                        context == null || context.canSwim(),
+                        context != null && context.canSprint(),
+                        maxNodes, maxFallHeight, context, previousPath, surfaceNavigation),
+                context,
+                corridorPruning ? buildCorridorStages(start, corridorTarget) : List.of(),
+                explicitTimeoutNanos(primaryTimeoutMs, PathingConfig.DEFAULT_PRIMARY_TIMEOUT_MS),
+                explicitTimeoutNanos(failureTimeoutMs, PathingConfig.DEFAULT_FAILURE_TIMEOUT_MS));
+    }
+
+    private static PurePathSearch.Options applyPreviousPath(PurePathSearch.Options options,
+                                                             List<BlockPos> previousPath) {
+        PurePathSearch.Options base = options == null ? PurePathSearch.Options.defaults() : options;
+        if (previousPath == null || previousPath.isEmpty()) {
+            return base;
+        }
+        return base.withPreviousPath(previousPath);
     }
 
     private PathSearch(PathWorldView world, BlockPos start, Goal goal,
                        PurePathSearch.Options baseOptions, CalculationContext context,
-                       List<PurePathSearch.Corridor> corridorStages) {
+                       List<PurePathSearch.Corridor> corridorStages,
+                       long primaryTimeoutNanos, long failureTimeoutNanos) {
         this.world = world;
         this.start = start;
         this.goal = goal;
@@ -268,10 +220,20 @@ public final class PathSearch {
         this.baseOptions = baseOptions;
         this.corridorStages = corridorStages == null ? List.of() : corridorStages;
         this.corridorStage = 0;
+        this.searchStartNanos = System.nanoTime();
+        this.primaryTimeoutNanos = Math.max(0L, primaryTimeoutNanos);
+        this.failureTimeoutNanos = Math.max(0L, failureTimeoutNanos);
         PurePathSearch.Options firstOptions = this.corridorStages.isEmpty()
                 ? baseOptions
                 : baseOptions.withCorridor(this.corridorStages.get(0), baseOptions.maxNodes());
-        this.search = new PurePathSearch(world, start, goal, firstOptions, context);
+        this.search = new PurePathSearch(world, start, goal, firstOptions, context,
+                this.primaryTimeoutNanos, this.failureTimeoutNanos);
+    }
+
+    private static long explicitTimeoutNanos(long timeoutMs, long fallbackMs) {
+        long ms = timeoutMs > 0L ? timeoutMs : fallbackMs;
+        ms = Math.max(1L, Math.min(600_000L, ms));
+        return ms * 1_000_000L;
     }
 
     private static PurePathSearch.Options buildOptions(
@@ -279,7 +241,8 @@ public final class PathSearch {
             boolean allowPlace, boolean allowBreak, boolean allowDownward,
             boolean allowParkour, boolean allowParkourAscend, boolean allowClimb,
             boolean allowSwimming, boolean canSprint,
-            int maxNodes, int maxFallHeight, CalculationContext context) {
+            int maxNodes, int maxFallHeight, CalculationContext context,
+            List<BlockPos> previousPath, boolean surfaceNavigation) {
         // 跑酷落点放置与极限跳依赖权重，无法从布尔参数推断，只能问上下文。
         boolean allowParkourPlace = context != null
                 && context.options().allowParkourPlace()
@@ -287,6 +250,8 @@ public final class PathSearch {
                 && context.options().weights().placeEnabled();
         boolean allowExtremeParkour = context != null
                 && context.options().weights().extremeParkourAllowed();
+        boolean allowWalkOnMagmaBlocks = context != null
+                && context.options().allowWalkOnMagmaBlocks();
 
         double heuristicScale = context != null ? context.options().heuristicScale() : 3.5D;
         if (!Double.isFinite(heuristicScale) || heuristicScale <= 0.0D) {
@@ -310,7 +275,10 @@ public final class PathSearch {
                 canSprint,
                 null,
                 null,
-                false);
+                false,
+                allowWalkOnMagmaBlocks,
+                surfaceNavigation,
+                previousPath);
     }
 
     private static List<PurePathSearch.Corridor> buildCorridorStages(BlockPos start, BlockPos corridorTarget) {
@@ -345,16 +313,36 @@ public final class PathSearch {
                 this.bestPartialResult = result;
             }
 
-            boolean retry = result != null
+            long elapsed = System.nanoTime() - this.searchStartNanos;
+            boolean timeBudgetExhausted = this.search.isTimedOut()
+                    || elapsed >= this.failureTimeoutNanos;
+            boolean retry = !timeBudgetExhausted
+                    && result != null
                     && (result.isPartial() || !result.isSuccess())
                     && this.corridorStage + 1 < this.corridorStages.size();
             if (retry) {
-                int remainingNodes = this.baseOptions.maxNodes() - this.completedNodes;
-                if (remainingNodes > 0) {
+                // maxNodes <= 0 表示关闭硬上限：走廊重试时继续传 0（不因节点上限被挡住）。
+                int remainingNodes;
+                if (this.baseOptions.maxNodes() <= 0) {
+                    remainingNodes = 0;
+                } else {
+                    remainingNodes = this.baseOptions.maxNodes() - this.completedNodes;
+                    if (remainingNodes <= 0) {
+                        retry = false;
+                    }
+                }
+                long remainingPrimary = Math.max(0L, this.primaryTimeoutNanos - elapsed);
+                long remainingFailure = Math.max(0L, this.failureTimeoutNanos - elapsed);
+                if (remainingFailure <= 0L) {
+                    retry = false;
+                }
+                if (retry) {
                     this.corridorStage++;
                     PurePathSearch.Corridor nextCorridor = this.corridorStages.get(this.corridorStage);
+                    // 新阶段继承整个 PathSearch 剩余的时间预算，而不是重新拿一份完整预算。
                     this.search = new PurePathSearch(this.world, this.start, this.goal,
-                            this.baseOptions.withCorridor(nextCorridor, remainingNodes), this.context);
+                            this.baseOptions.withCorridor(nextCorridor, remainingNodes), this.context,
+                            remainingPrimary, remainingFailure);
                     if (System.nanoTime() >= deadlineNanos) {
                         return Status.RUNNING;
                     }

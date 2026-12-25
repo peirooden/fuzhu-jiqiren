@@ -1,16 +1,26 @@
 package com.autobridge.path.search;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
+import com.autobridge.config.PathingConfig;
 import com.autobridge.path.cost.CalculationContext;
 import com.autobridge.path.cost.MovementWeights;
+import com.autobridge.path.movement.MoveOptions;
+import com.autobridge.path.movement.MoveSink;
+import com.autobridge.path.movement.Movement;
+import com.autobridge.path.movement.MovementHelper;
+import com.autobridge.path.movement.Moves;
+import com.autobridge.path.movement.MutableMoveResult;
 import com.autobridge.path.model.ActionCosts;
 import com.autobridge.path.model.PathNode;
 import com.autobridge.path.model.PathWorldView;
 import com.autobridge.path.model.Goal;
+import com.autobridge.path.model.GoalSurfaceXZ;
 
+import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 
@@ -25,8 +35,6 @@ import net.minecraft.util.math.BlockPos;
  * <table border="1">
  *   <caption>移除项</caption>
  *   <tr><th>移除</th><th>原因</th></tr>
- *   <tr><td>{@code PathFavoring}（偏好上一路径）</td>
- *       <td>它给代价打折扣，使启发式不再可采纳；属于权重补丁，不属于搜索算法</td></tr>
  *   <tr><td>{@code MoveRiskMemory}（失败记忆）</td>
  *       <td>跨搜索共享的可变状态，会让同一起点终点的搜索结果依赖于历史，无法复现</td></tr>
  *   <tr><td>7 系数部分路径终点选择</td>
@@ -38,7 +46,11 @@ import net.minecraft.util.math.BlockPos;
  * </table>
  *
  * <h2>保留</h2>
- * 全部移动语义（9 组方向），因为它们定义了「什么是合法的移动」：
+ * <p>偏好上一路径（移植自 Soprano/Baritone {@code Favoring}）：在单次搜索的 {@link Options} 里传入
+ * 上一路径坐标快照，落在该路径上的终点节点按 {@link #BACKTRACK_COST_FAVORING_COEFFICIENT} 打折；
+ * 不读取任何全局可变状态，因此同一 {@link Options} 的搜索结果可复现。
+ *
+ * <p>全部移动语义（9 组方向），因为它们定义了「什么是合法的移动」：
  * <ol>
  *   <li>同层直走（含搭桥、挖穿、跨水面）</li>
  *   <li>上台阶 +1</li>
@@ -88,13 +100,41 @@ public final class PurePathSearch {
 
         /** 覆盖起点与目标的连线、四周各外扩 {@code margin} 格的盒子。 */
         public static Bounds around(BlockPos start, BlockPos target, int margin) {
+            return aroundTargets(start, target == null ? List.of() : List.of(target), margin);
+        }
+
+        /**
+         * 覆盖起点与全部目标的包围盒、四周各外扩 {@code margin} 格
+         * （挖矿 GoalComposite 有多个候选矿点时使用）。
+         */
+        public static Bounds aroundTargets(BlockPos start, Collection<BlockPos> targets, int margin) {
             int m = Math.max(0, margin);
-            int minX = Math.min(start.getX(), target.getX()) - m;
-            int maxX = Math.max(start.getX(), target.getX()) + m;
-            int minY = Math.min(start.getY(), target.getY()) - m;
-            int maxY = Math.max(start.getY(), target.getY()) + m;
-            int minZ = Math.min(start.getZ(), target.getZ()) - m;
-            int maxZ = Math.max(start.getZ(), target.getZ()) + m;
+            if (start == null) {
+                if (targets == null || targets.isEmpty()) {
+                    return new Bounds(0, 0, 0, 0, 0, 0);
+                }
+                BlockPos first = targets.iterator().next();
+                start = first;
+            }
+            int minX = start.getX() - m;
+            int maxX = start.getX() + m;
+            int minY = start.getY() - m;
+            int maxY = start.getY() + m;
+            int minZ = start.getZ() - m;
+            int maxZ = start.getZ() + m;
+            if (targets != null) {
+                for (BlockPos target : targets) {
+                    if (target == null) {
+                        continue;
+                    }
+                    minX = Math.min(minX, target.getX() - m);
+                    maxX = Math.max(maxX, target.getX() + m);
+                    minY = Math.min(minY, target.getY() - m);
+                    maxY = Math.max(maxY, target.getY() + m);
+                    minZ = Math.min(minZ, target.getZ() - m);
+                    maxZ = Math.max(maxZ, target.getZ() + m);
+                }
+            }
             return new Bounds(minX, minY, minZ, maxX, maxY, maxZ);
         }
 
@@ -151,6 +191,7 @@ public final class PurePathSearch {
      * 不再需要匹配构造器重载。
      */
     public record Options(
+            /** 可选硬安全上限：{@code <= 0} 表示禁用；正常终止由时间预算负责。 */
             int maxNodes,
             int maxFallHeight,
             /** 加权启发式倍率。1.0 = 标准 A*（可采纳）；&gt;1 更快但不保证最优。 */
@@ -173,7 +214,27 @@ public final class PurePathSearch {
             /** 起终点走廊裁剪；{@code null} 表示不裁剪。 */
             Corridor corridor,
             /** Greedy Best-First：只按启发式 h 排序（忽略已走代价 g），节点更少但不保证最短。 */
-            boolean greedyBestFirst) {
+            boolean greedyBestFirst,
+            /**
+             * 冻结的岩浆块可站立选项：结构视图仍把岩浆块视为危险方块，
+             * 这里为 {@code true} 时才允许把岩浆块当作可踩支撑（与执行期 MoveOptions 同一快照）。
+             */
+            boolean allowWalkOnMagmaBlocks,
+            /**
+             * 地表寻路约束：所有展开节点必须位于列地表脚位及以上（拒绝洞穴/地下/室内被覆盖层），
+             * 且到达 {@link GoalSurfaceXZ} 时必须恰好落在目标列的地表脚位；起点的 9x9 邻域
+             * 作为“脱困区”豁免，方便玩家从洞穴/屋内走出到地表。
+             */
+            boolean surfaceNavigation,
+            /**
+             * 上一路径坐标快照（可空/空列表表示不偏好）：落在这些坐标上的终点节点按
+             * {@link PurePathSearch#BACKTRACK_COST_FAVORING_COEFFICIENT} 打折，移植自 Soprano/Baritone {@code Favoring}。
+             */
+            List<BlockPos> previousPath) {
+
+        public Options {
+            previousPath = previousPath == null ? List.of() : List.copyOf(previousPath);
+        }
 
         /** 复制选项并替换走廊与节点上限（供走廊逐级放宽重试使用）。 */
         public Options withCorridor(Corridor newCorridor, int newMaxNodes) {
@@ -181,17 +242,48 @@ public final class PurePathSearch {
                     this.allowDiagonal, this.allowDiagonalVertical, this.allowPlace, this.allowBreak,
                     this.allowDownward, this.allowParkour, this.allowParkourAscend,
                     this.allowParkourPlace, this.allowExtremeParkour, this.allowClimb,
-                    this.allowSwimming, this.canSprint, this.bounds, newCorridor, this.greedyBestFirst);
+                    this.allowSwimming, this.canSprint, this.bounds, newCorridor, this.greedyBestFirst,
+                    this.allowWalkOnMagmaBlocks, this.surfaceNavigation, this.previousPath);
+        }
+
+        /** 复制选项并替换偏好用的上一路径快照（{@code null}/空列表表示不偏好）。 */
+        public Options withPreviousPath(List<BlockPos> newPreviousPath) {
+            List<BlockPos> normalized = newPreviousPath == null ? List.of() : List.copyOf(newPreviousPath);
+            if (normalized.equals(this.previousPath)) {
+                return this;
+            }
+            return new Options(this.maxNodes, this.maxFallHeight, this.heuristicScale,
+                    this.allowDiagonal, this.allowDiagonalVertical, this.allowPlace, this.allowBreak,
+                    this.allowDownward, this.allowParkour, this.allowParkourAscend,
+                    this.allowParkourPlace, this.allowExtremeParkour, this.allowClimb,
+                    this.allowSwimming, this.canSprint, this.bounds, this.corridor, this.greedyBestFirst,
+                    this.allowWalkOnMagmaBlocks, this.surfaceNavigation, normalized);
+        }
+
+        /** 复制选项并设置地表寻路开关。 */
+        public Options withSurfaceNavigation(boolean surfaceNavigation) {
+            if (this.surfaceNavigation == surfaceNavigation) {
+                return this;
+            }
+            return new Options(this.maxNodes, this.maxFallHeight, this.heuristicScale,
+                    this.allowDiagonal, this.allowDiagonalVertical, this.allowPlace, this.allowBreak,
+                    this.allowDownward, this.allowParkour, this.allowParkourAscend,
+                    this.allowParkourPlace, this.allowExtremeParkour, this.allowClimb,
+                    this.allowSwimming, this.canSprint, this.bounds, this.corridor, this.greedyBestFirst,
+                    this.allowWalkOnMagmaBlocks, surfaceNavigation, this.previousPath);
         }
 
         /**
          * 默认选项：与 {@code PathingConfig} 的默认值一致。
+         *
+         * <p>岩浆块可站立默认关闭（{@code false}，与 {@code PathingConfig.allowWalkOnMagmaBlocks} 的默认值一致）；
+         * 需要开启时由调用方从冻结上下文派生（见 {@link #from}）或显式设置。
          */
         public static Options defaults() {
             return new Options(200_000, 3, 3.5D,
                     true, true, true, true, true,
                     true, true, false, false, true, true, true,
-                    null, null, false);
+                    null, null, false, false, false, List.of());
         }
 
         /** 从冻结上下文派生全部开关（上下文为 {@code null} 时退化为 {@link #defaults()}）。 */
@@ -218,11 +310,14 @@ public final class PurePathSearch {
                     context.options().allowParkourPlace() && w.parkourPlaceEnabled() && w.placeEnabled(),
                     w.extremeParkourAllowed(),
                     context.options().allowClimb(),
-                    context.options().allowSwimming() && context.canSprint(),
+                    context.canSwim(),
                     context.canSprint(),
                     null,
                     null,
-                    false);
+                    false,
+                    context.options().allowWalkOnMagmaBlocks(),
+                    false,
+                    List.of());
         }
     }
 
@@ -233,55 +328,18 @@ public final class PurePathSearch {
     /** 代价比较的容差：小于它视为「没有变优」，避免浮点误差引发无意义的重新入堆。 */
     private static final double EPSILON = 1.0E-4D;
 
-    /** 对角步的距离系数。Minecraft 对角移动速度模长不变，所以跨 (1,1) 要走 √2 倍时间。 */
-    private static final double SQRT_2 = Math.sqrt(2.0D);
-
-    /** 三维对角（水平斜向 + 上下 1 格）水中移动的距离系数。 */
-    private static final double SQRT_3 = Math.sqrt(3.0D);
-
-    /** 疑似流水在水速基础上的额外惩罚，让路径尽量绕开瀑布边缘。 */
-    private static final double FLOWING_WATER_PENALTY = ActionCosts.WATER_ONE_BLOCK_COST;
-
-    /** 跑酷向上跳的最大水平距离（Baritone：最多 3 格且必须疾跑）。 */
-    private static final int MAX_PARKOUR_ASCEND_DISTANCE = 3;
-
     /**
-     * 走跳能跨过的最大<b>空隙格数</b>。
-     *
-     * <p>「1 格空隙」= 起跳格与落点格之间隔着 1 格空气，落点在 2 格外（{@code dist = 2}）。
-     * 这与原版走跳极限 2.661 格一致：能跨 1 格，跨不了 2 格。
+     * 上一路径偏好系数（移植自 Soprano/Baritone {@code backtrackCostFavoringCoefficient}，默认 0.5）：
+     * 终点落在上一路径上的边，其移动代价乘以该系数。与 Soprano 一致，系数为 1 时完全跳过偏好。
      */
-    private static final int WALK_JUMP_MAX_GAP = 1;
+    public static final double BACKTRACK_COST_FAVORING_COEFFICIENT = 0.5D;
 
-    /**
-     * 疾跑跳能跨过的最大<b>间隙格数</b>。
-     *
-     * <p>「3 格间隙」= 落点在 4 格外（{@code dist = 4}），对应原版疾跑跳极限 4.210 格。
-     */
-    private static final int SPRINT_JUMP_MAX_GAP = 3;
+    /** 与 Soprano/Baritone 一致：找到离起点超过 5 格的路径后，主超时开始生效。 */
+    private static final double MIN_DIST_PATH = 5.0D;
+    private static final double MIN_DIST_PATH_SQ = MIN_DIST_PATH * MIN_DIST_PATH;
 
-    /**
-     * 极限跳（4 格间隙）的最大间隙格数。
-     *
-     * <p>落点在 5 格外。原版疾跑跳极限是 4.210 格，够不到 5 格 ——
-     * 所以这一档<b>必须</b>配合助跑与特定条件，属于高风险的极限操作。
-     *
-     * <p>默认<b>不生成</b>：只有 {@code parkourWeight >= 8} 时才会启用，
-     * 与执行层的门槛一致。
-     */
-    private static final int EXTREME_JUMP_MAX_GAP = 4;
-
-    private static final int[] CARDINAL_DX = {1, -1, 0, 0};
-    private static final int[] CARDINAL_DZ = {0, 0, 1, -1};
-    private static final int[] DIAGONAL_DX = {1, 1, -1, -1};
-    private static final int[] DIAGONAL_DZ = {1, -1, 1, -1};
-
-    /** 放方块时可贴靠的方向：水平四方 + 下方（不含上方）。 */
-    private static final int[] ANCHOR_DX = {0, 0, 1, -1, 0};
-    private static final int[] ANCHOR_DY = {0, 0, 0, 0, -1};
-    private static final int[] ANCHOR_DZ = {-1, 1, 0, 0, 0};
-
-    private static final int NO_LANDING = Integer.MIN_VALUE;
+    /** 超时检查间隔（节点数）：每 64 个展开节点检查一次，避免每节点读时钟的开销。 */
+    private static final int TIME_CHECK_INTERVAL_MASK = 63;
 
     // ================================================================
     // 状态
@@ -315,6 +373,37 @@ public final class PurePathSearch {
     /** 水陆切换额外偏好惩罚（tick/次）。 */
     private final double waterTransitionPenalty;
 
+    /** 一次搜索冻结的移动开关/权重快照；{@link Moves}/{@link MovementHelper} 只读它。 */
+    private final MoveOptions moveOptions;
+
+    /** 是否启用冻结的地表寻路约束（节点必须位于列地表脚位及以上）。 */
+    private final boolean surfaceNavigation;
+
+    /** 上一路径坐标 → 偏好系数（默认 1.0 = 不偏好）。 */
+    private final Long2DoubleOpenHashMap favorings = new Long2DoubleOpenHashMap();
+
+    /** 每个节点只查一次偏好系数（NaN 表示尚未缓存），避免同一邻居被多条边反复查表。 */
+    private final Long2DoubleOpenHashMap favorCache = new Long2DoubleOpenHashMap();
+
+    /** 是否存在非空上一路径偏好；为空时松弛热路径完全跳过偏好分支。 */
+    private final boolean hasFavoring;
+
+    /** 邻居定价复用的结果对象（搜索热路径不分配 Movement 对象）。 */
+    private final MutableMoveResult moveResult = new MutableMoveResult();
+
+    /** 全部候选边生成器，顺序决定等价代价时的平局选择。 */
+    private static final Moves[] MOVES = Moves.values();
+
+    /** 当前正在展开的节点；只在单线程搜索循环内使用，供 MoveSink 回调读取。 */
+    private PathNode expandingCurrent;
+
+    private final MoveSink moveSink = new MoveSink() {
+        @Override
+        public void accept(Moves kind, MutableMoveResult res) {
+            relaxEdge(PurePathSearch.this.expandingCurrent, kind, res.x, res.y, res.z, res.cost);
+        }
+    };
+
     private final int startX;
     private final int startY;
     private final int startZ;
@@ -340,6 +429,24 @@ public final class PurePathSearch {
     private State state = State.RUNNING;
     private Result result;
 
+    /** 搜索起始时刻（{@link System#nanoTime()}），用于主/失败时间预算。 */
+    private final long searchStartNanos;
+
+    /** 主超时（纳秒）：一旦 {@link #failing} 为 false（已找到 >5 格进展）即生效。 */
+    private final long primaryTimeoutNanos;
+
+    /** 失败超时（纳秒）：搜索的绝对时间上限。 */
+    private final long failureTimeoutNanos;
+
+    /** 未加载区块边界节点计数上限（构造时从 PathingConfig 冻结）。 */
+    private final int maxChunkBorderFetch;
+
+    /** 是否仍处于「尚未找到 >5 格有效进展」的失败探测阶段（语义对齐 Soprano AStarPathFinder）。 */
+    private boolean failing = true;
+
+    /** 是否因时间预算耗尽而结束。 */
+    private boolean timedOut = false;
+
     // ================================================================
     // 结果
     // ================================================================
@@ -350,15 +457,24 @@ public final class PurePathSearch {
         public final boolean success;
         public final boolean partial;
         public final List<BlockPos> positions;
+        /** 路径边对象：长度 = positions.size()-1（起终点相同的退化路径为空）。 */
+        public final List<Movement> movements;
         public final int nodesExpanded;
         public final String reason;
         private final double[] cumulativeCosts;
 
         public Result(boolean success, boolean partial, List<BlockPos> positions,
                       int nodesExpanded, String reason, double[] cumulativeCosts) {
+            this(success, partial, positions, nodesExpanded, reason, cumulativeCosts, List.of());
+        }
+
+        public Result(boolean success, boolean partial, List<BlockPos> positions,
+                      int nodesExpanded, String reason, double[] cumulativeCosts,
+                      List<Movement> movements) {
             this.success = success;
             this.partial = partial;
             this.positions = positions == null ? List.of() : List.copyOf(positions);
+            this.movements = movements == null ? List.of() : List.copyOf(movements);
             this.nodesExpanded = nodesExpanded;
             this.reason = reason == null ? "" : reason;
             this.cumulativeCosts = cumulativeCosts == null ? new double[0] : cumulativeCosts.clone();
@@ -367,6 +483,7 @@ public final class PurePathSearch {
         public boolean isSuccess() { return this.success; }
         public boolean isPartial() { return this.partial; }
         public List<BlockPos> getPositions() { return this.positions; }
+        public List<Movement> getMovements() { return this.movements; }
         public int getNodesExpanded() { return this.nodesExpanded; }
         public String getReason() { return this.reason; }
 
@@ -402,6 +519,26 @@ public final class PurePathSearch {
 
     public PurePathSearch(PathWorldView world, BlockPos start, Goal goal,
                           Options options, CalculationContext context) {
+        this(world, start, goal, options, context,
+                millisToNanos(clampTimeoutMs(PathingConfig.primaryTimeoutMS,
+                        PathingConfig.DEFAULT_PRIMARY_TIMEOUT_MS,
+                        PathingConfig.MIN_PRIMARY_TIMEOUT_MS,
+                        PathingConfig.MAX_PRIMARY_TIMEOUT_MS)),
+                millisToNanos(clampTimeoutMs(PathingConfig.failureTimeoutMS,
+                        PathingConfig.DEFAULT_FAILURE_TIMEOUT_MS,
+                        PathingConfig.MIN_FAILURE_TIMEOUT_MS,
+                        PathingConfig.MAX_FAILURE_TIMEOUT_MS)));
+    }
+
+    /**
+     * 使用调用方给定的时间预算构造搜索。
+     *
+     * @param primaryTimeoutNanos  主超时（纳秒）：已找到离起点 &gt;5 格的有效进展后生效
+     * @param failureTimeoutNanos  失败超时（纳秒）：绝对时间上限
+     */
+    public PurePathSearch(PathWorldView world, BlockPos start, Goal goal,
+                          Options options, CalculationContext context,
+                          long primaryTimeoutNanos, long failureTimeoutNanos) {
         if (world == null) throw new NullPointerException("world");
         if (start == null) throw new NullPointerException("start");
         if (goal == null) throw new NullPointerException("goal");
@@ -409,6 +546,12 @@ public final class PurePathSearch {
         this.world = world;
         this.goal = goal;
         this.opts = options == null ? Options.defaults() : options;
+        this.surfaceNavigation = this.opts.surfaceNavigation();
+        this.searchStartNanos = System.nanoTime();
+        this.primaryTimeoutNanos = Math.max(0L, primaryTimeoutNanos);
+        this.failureTimeoutNanos = Math.max(0L, failureTimeoutNanos);
+        this.maxChunkBorderFetch = Math.max(PathingConfig.MIN_CHUNK_BORDER_FETCH,
+                Math.min(PathingConfig.MAX_CHUNK_BORDER_FETCH, PathingConfig.pathingMaxChunkBorderFetch));
         this.context = context;
         this.weights = context != null ? context.options().weights() : MovementWeights.defaults();
         double configuredJumpPenalty = context != null ? context.jumpPenalty() : ActionCosts.JUMP_PENALTY;
@@ -422,6 +565,40 @@ public final class PurePathSearch {
                 && configuredWaterTransition >= 0.0D
                 ? configuredWaterTransition
                 : ActionCosts.WATER_TRANSITION_PENALTY_DEFAULT;
+        this.moveOptions = new MoveOptions(
+                this.opts.allowDiagonal(),
+                this.opts.allowDiagonalVertical(),
+                this.opts.allowPlace(),
+                this.opts.allowBreak(),
+                this.opts.allowDownward(),
+                this.opts.allowParkour(),
+                this.opts.allowParkourAscend(),
+                this.opts.allowParkourPlace(),
+                this.opts.allowExtremeParkour(),
+                this.opts.allowClimb(),
+                this.opts.allowSwimming(),
+                this.opts.canSprint(),
+                this.opts.maxFallHeight(),
+                this.jumpPenalty,
+                this.waterTransitionPenalty,
+                this.weights,
+                this.opts.allowWalkOnMagmaBlocks());
+
+        // 偏好上一路径（Soprano Favoring）：只使用本次搜索 Options 里冻结的路径快照，
+        // 不读写任何全局可变状态；系数为 1 或路径为空时禁用。
+        this.favorings.defaultReturnValue(1.0D);
+        this.favorCache.defaultReturnValue(Double.NaN);
+        List<BlockPos> previousPath = this.opts.previousPath();
+        if (BACKTRACK_COST_FAVORING_COEFFICIENT != 1.0D
+                && previousPath != null && !previousPath.isEmpty()) {
+            for (BlockPos pos : previousPath) {
+                if (pos != null) {
+                    this.favorings.put(pack(pos.getX(), pos.getY(), pos.getZ()),
+                            BACKTRACK_COST_FAVORING_COEFFICIENT);
+                }
+            }
+        }
+        this.hasFavoring = !this.favorings.isEmpty();
 
         // 加权启发式：搭桥/挖方时每步真实代价远高于「走路」，纯步速启发式无法引导，
         // 因此放大倍数让 f 值产生区分度。倍率 > 1 时不再保证最优，这是有意的取舍。
@@ -444,14 +621,24 @@ public final class PurePathSearch {
         this.openSet.insert(this.startNode);
         this.bestNode = this.startNode;
 
-        // 注意：context 只在选项派生阶段使用；搜索本身不再读它，
-        // 这样可以拿到「一次搜索一把开关」的确定性行为。
+        // 注意：context 除用于构造时的选项派生外，还会在 expand 时传给 Moves，
+        // 并在 relaxEdge 中用于叠加 FailedMoves/SwimStalls 惩罚（搜索开始时已冻结快照）。
     }
 
     /** 便捷构造：从上下文派生选项。 */
     public PurePathSearch(PathWorldView world, BlockPos start, Goal goal,
                           int maxNodes, int maxFallHeight, CalculationContext context) {
         this(world, start, goal, Options.from(context, maxNodes, maxFallHeight), context);
+    }
+
+    private static long clampTimeoutMs(long timeoutMs, long fallbackMs, long minMs, long maxMs) {
+        long value = timeoutMs > 0L ? timeoutMs : fallbackMs;
+        return Math.max(minMs, Math.min(maxMs, value));
+    }
+
+    private static long millisToNanos(long millis) {
+        long clamped = Math.max(0L, Math.min(Long.MAX_VALUE / 1_000_000L, millis));
+        return clamped * 1_000_000L;
     }
 
     // ================================================================
@@ -469,24 +656,42 @@ public final class PurePathSearch {
         }
 
         // 起点本身就在目标内
-        if (this.goal.isInGoal(this.startX, this.startY, this.startZ)) {
+        if (this.isGoalNode(this.startX, this.startY, this.startZ)) {
             this.state = State.SUCCESS;
             this.result = new Result(true, false,
                     List.of(new BlockPos(this.startX, this.startY, this.startZ)),
                     0, "起始位置已在目标内", new double[]{0.0D});
             return this.state;
         }
-        if (!isColumnLoaded(this.startX, this.startZ)) {
+        if (!MovementHelper.isColumnLoaded(this.world, this.startX, this.startZ)) {
             this.state = State.FAILED;
             this.result = new Result(false, false, List.of(), 0, "起始区块未加载", null);
             return this.state;
         }
 
+        // 每次 step 进入时也检查一次整体时间预算：即使本次时间片已过，超时也应直接收尾而不是继续 RUNNING。
+        long entryNow = System.nanoTime();
+        if (this.isTimedOut(entryNow)) {
+            this.finishTimeout();
+            return this.state;
+        }
+        if (entryNow >= deadlineNanos) {
+            return State.RUNNING;
+        }
+
         while (this.state == State.RUNNING) {
+            if ((this.nodesExpanded & TIME_CHECK_INTERVAL_MASK) == 0) {
+                long now = System.nanoTime();
+                if (this.isTimedOut(now)) {
+                    this.finishTimeout();
+                    break;
+                }
+            }
             if (System.nanoTime() >= deadlineNanos) {
                 return State.RUNNING;
             }
-            if (this.nodesExpanded >= this.opts.maxNodes()) {
+            // 节点上限仅作可选硬安全上限：<= 0 表示禁用，正常由时间预算终止。
+            if (this.opts.maxNodes() > 0 && this.nodesExpanded >= this.opts.maxNodes()) {
                 this.finish("超出节点上限");
                 break;
             }
@@ -504,16 +709,16 @@ public final class PurePathSearch {
                 continue;
             }
 
-            if (this.goal.isInGoal(current.x, current.y, current.z)) {
+            if (this.isGoalNode(current.x, current.y, current.z)) {
                 this.state = State.SUCCESS;
                 this.result = new Result(true, false, buildPath(current),
-                        this.nodesExpanded, "已到达目标", buildCosts(current));
+                        this.nodesExpanded, "已到达目标", buildCosts(current), buildMovements(current));
                 break;
             }
 
-            if (touchesUnloadedBorder(current.x, current.z)
-                    && ++this.unloadedBorderNodes >= 16) {
-                this.finish("到达未加载区块边界");
+            if (MovementHelper.touchesUnloadedBorder(this.world, current.x, current.z)
+                    && ++this.unloadedBorderNodes >= this.maxChunkBorderFetch) {
+                this.finish("到达未加载区块边界（达到抓取上限 " + this.maxChunkBorderFetch + "）");
                 break;
             }
 
@@ -523,6 +728,32 @@ public final class PurePathSearch {
         }
 
         return this.state;
+    }
+
+    /** 时间预算是否已耗尽：失败超时总是生效；主超时仅在已取得 &gt;5 格有效进展（{@code !failing}）后生效。 */
+    private boolean isTimedOut(long nowNanos) {
+        long elapsed = nowNanos - this.searchStartNanos;
+        return elapsed >= this.failureTimeoutNanos
+                || (!this.failing && elapsed >= this.primaryTimeoutNanos);
+    }
+
+    /** 以「规划超时」结束：finish() 会在存在 bestNode 时返回部分路径，否则 FAILED。 */
+    private void finishTimeout() {
+        this.timedOut = true;
+        this.finish("规划超时");
+    }
+
+    /** 邻居成功创建或变优时更新距离进展标记（对齐 Soprano：离起点平方距离 &gt; 25 即不再处于 failing）。 */
+    private void noteProgress(PathNode neighbor) {
+        if (!this.failing) {
+            return;
+        }
+        long dx = neighbor.x - this.startX;
+        long dy = neighbor.y - this.startY;
+        long dz = neighbor.z - this.startZ;
+        if ((double) (dx * dx + dy * dy + dz * dz) > MIN_DIST_PATH_SQ) {
+            this.failing = false;
+        }
     }
 
     /**
@@ -547,536 +778,68 @@ public final class PurePathSearch {
     // ================================================================
 
     private void expand(PathNode current) {
-        final int x = current.x;
-        final int y = current.y;
-        final int z = current.z;
-
-        expandCardinal(current, x, y, z);
-        expandStepUp(current, x, y, z);
-        expandDrop(current, x, y, z);
-        expandDiagonal(current, x, y, z);
-        expandDiagonalVertical(current, x, y, z);
-        expandPillar(current, x, y, z);
-        expandDown(current, x, y, z);
-        expandSwimVertical(current, x, y, z);
-        expandParkour(current, x, y, z);
-        expandClimb(current, x, y, z);
-    }
-
-    /** 1) 同层直走：实地 / 水面 / 搭桥。 */
-    private void expandCardinal(PathNode current, int x, int y, int z) {
-        for (int i = 0; i < 4; i++) {
-            int nx = x + CARDINAL_DX[i];
-            int nz = z + CARDINAL_DZ[i];
-            if (!isColumnLoaded(nx, nz)) {
-                continue;
-            }
-            double clear = clearanceCost(nx, y, nz);
-            if (clear < 0.0D) {
-                continue;
-            }
-            if (isSubmergedNode(nx, y, nz)) {
-                continue; // 不规划水下格（即使贴着水底），避免消耗氧气
-            }
-            double support;
-            if (this.world.isWalkableOn(nx, y - 1, nz)) {
-                support = 0.0D;
-            } else if (isSwimNode(nx, y, nz)) {
-                support = 0.0D;
-            } else if (canBridgeTo(current, nx, y, nz)) {
-                double placeCost = placeCostAt(nx, y - 1, nz);
-                if (placeCost <= 0.0D) {
-                    continue;
-                }
-                support = placeCost;
-            } else {
-                continue;
-            }
-            relax(current, nx, y, nz, traverseCost(current, nx, y, nz, 1.0D) + clear + support);
+        this.expandingCurrent = current;
+        for (Moves kind : MOVES) {
+            this.moveResult.reset();
+            kind.apply(this.world, this.moveOptions, this.context, current, this.moveResult, this.moveSink);
         }
-    }
-
-    /**
-     * 搭桥可行性的 <b>O(1)</b> 判定（这是性能关键）。
-     *
-     * <h3>要解决什么</h3>
-     * A* 在<b>静态</b>世界视图上搜索：规划到第 N 格时，第 N-1 格那块「计划要放」的方块
-     * 此刻仍是空气。如果严格要求目标格四周已有实地可贴，从第 3 格起就找不到贴面，
-     * 搭桥分支被拒，搜索退化成原地垫塔 —— 这正是「在平台上原地起跳、不往前走」的原因。
-     *
-     * <h3>为什么不能再回溯</h3>
-     * 上一版沿 {@code previous} 回溯最多 128 个祖先逐格查询，单次 relax 最坏 128 次世界查询，
-     * 乘上几万节点就是千万级查询。这是超时的直接来源。
-     *
-     * <h3>本实现的做法</h3>
-     * 只看当前节点自身，O(1)：
-     * <ul>
-     *   <li>目标格下方必须是可替换（能放东西）；</li>
-     *   <li>且「自己脚下那块」已经实心，或是空气（= 前一步也靠搭桥，链条会自己接上）。</li>
-     * </ul>
-     * 链条的合法性由搜索本身保证：能在虚空中连续搭桥，说明每一格都满足这个条件，
-     * 而起点必然是真实地面（否则第一个格子就不成立）。
-     *
-     * @return 是否允许在此架桥
-     */
-    private boolean canBridgeTo(PathNode current, int nx, int nY, int nz) {
-        if (!this.opts.allowPlace()) {
-            return false;
-        }
-        int floorY = nY - 1;
-        if (floorY < this.bottomY) {
-            return false;
-        }
-        if (!this.world.isReplaceable(nx, floorY, nz)) {
-            return false;
-        }
-        // 已经贴着真实地形：直接成立
-        if (hasPlacementAnchor(nx, floorY, nz)) {
-            return true;
-        }
-        // 连续搭桥：自己脚下那块是实心，或它本身也是（即将被放下的）空气。
-        int ownFloorY = current.y - 1;
-        if (ownFloorY < this.bottomY) {
-            return false;
-        }
-        return this.world.isWalkableOn(current.x, ownFloorY, current.z)
-                || this.world.isReplaceable(current.x, ownFloorY, current.z);
-    }
-
-    /** 2) 上台阶 +1。 */
-    private void expandStepUp(PathNode current, int x, int y, int z) {
-        int ny = y + 1;
-        if (!inWorldY(ny) || !inWorldY(y + 2)) {
-            return;
-        }
-        for (int i = 0; i < 4; i++) {
-            int nx = x + CARDINAL_DX[i];
-            int nz = z + CARDINAL_DZ[i];
-            if (!isColumnLoaded(nx, nz)) {
-                continue;
-            }
-            if (isSubmergedNode(nx, ny, nz)) {
-                continue;
-            }
-            double headroom1 = passableCost(x, y + 1, z);
-            double headroom2 = passableCost(x, y + 2, z);
-            if (headroom1 < 0.0D || headroom2 < 0.0D) {
-                continue;
-            }
-            double clear = clearanceCost(nx, ny, nz);
-            if (clear < 0.0D) {
-                continue;
-            }
-            double support;
-            if (this.world.isWalkableOn(nx, y, nz)) {
-                support = 0.0D;
-            } else if (isSwimNode(nx, ny, nz)) {
-                support = 0.0D;
-            } else if (this.opts.allowPlace() && this.world.isReplaceable(nx, y, nz)
-                    && this.world.isWalkableOn(nx, y - 1, nz)) {
-                double placeCost = placeCostAt(nx, y, nz);
-                if (placeCost <= 0.0D) {
-                    continue;
-                }
-                support = placeCost;
-            } else {
-                continue;
-            }
-            boolean startSwim = isSwimNode(x, y, z);
-            boolean targetSwim = isSwimNode(nx, ny, nz);
-            double cost;
-            if (startSwim && targetSwim) {
-                cost = traverseCost(current, nx, ny, nz, SQRT_2)
-                        + clear + support + headroom1 + headroom2;
-            } else {
-                cost = ActionCosts.WALK_ONE_BLOCK_COST
-                        + ActionCosts.JUMP_ONE_BLOCK_COST
-                        + this.jumpPenalty
-                        + clear + support + headroom1 + headroom2;
-            }
-            relax(current, nx, ny, nz, cost);
-        }
-    }
-
-    /** 3) 下落 / 下台阶。 */
-    private void expandDrop(PathNode current, int x, int y, int z) {
-        int fallLimit = maxFallLimit();
-        if (fallLimit <= 0) {
-            return;
-        }
-        for (int i = 0; i < 4; i++) {
-            int nx = x + CARDINAL_DX[i];
-            int nz = z + CARDINAL_DZ[i];
-            if (!isColumnLoaded(nx, nz)) {
-                continue;
-            }
-            if (!this.world.isPassable(nx, y, nz) || !this.world.isPassable(nx, y + 1, nz)) {
-                continue;
-            }
-            int landingY = findLandingY(nx, y, nz, fallLimit);
-            if (landingY == NO_LANDING || isSubmergedNode(nx, landingY, nz)) {
-                continue;
-            }
-            double fall = ActionCosts.fallCost(y - landingY);
-            double cost = fall + ActionCosts.CENTER_AFTER_FALL_COST;
-            if (fallLimit > this.opts.maxFallHeight() && this.context != null) {
-                // 超出无伤下落上限，必须靠落地水桶：额外计一次水桶放置
-                double bucket = this.context.placeBucketCost();
-                if (!Double.isFinite(bucket) || bucket <= 0.0D || bucket >= ActionCosts.COST_INF) {
-                    continue;
-                }
-                cost += bucket;
-            }
-            relax(current, nx, landingY, nz, cost);
-        }
-    }
-
-    /** 4) 同层对角（陆地与水面均可斜向游泳；不规划水下格，两侧不穿角）。 */
-    private void expandDiagonal(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowDiagonal()) {
-            return;
-        }
-        boolean startOnClimbable = y - 1 >= this.bottomY && this.world.isClimbable(x, y - 1, z);
-        if (startOnClimbable) {
-            return;
-        }
-        boolean startSwim = isSwimNode(x, y, z);
-        for (int i = 0; i < 4; i++) {
-            int dx = DIAGONAL_DX[i];
-            int dz = DIAGONAL_DZ[i];
-            int nx = x + dx;
-            int nz = z + dz;
-            if (!isColumnLoaded(nx, nz) || !isColumnLoaded(x + dx, z) || !isColumnLoaded(x, z + dz)) {
-                continue;
-            }
-            if (isSubmergedNode(nx, y, nz)) {
-                continue; // 只允许水面斜游，不规划水下斜向格
-            }
-            // 两条直角边都要能通过：原版对角移动贴着格角，两侧都被堵时会卡住
-            if (!this.world.isPassable(x + dx, y, z) || !this.world.isPassable(x + dx, y + 1, z)) {
-                continue;
-            }
-            if (!this.world.isPassable(x, y, z + dz) || !this.world.isPassable(x, y + 1, z + dz)) {
-                continue;
-            }
-            double clear = clearanceCost(nx, y, nz);
-            if (clear < 0.0D) {
-                continue;
-            }
-            boolean targetSwim = isSwimNode(nx, y, nz);
-            if (!this.world.isWalkableOn(nx, y - 1, nz) && !targetSwim) {
-                continue;
-            }
-            if (y - 1 >= this.bottomY && this.world.isClimbable(nx, y - 1, nz)) {
-                continue;
-            }
-            relax(current, nx, y, nz,
-                    traverseCost(current, nx, y, nz, SQRT_2, startSwim) + clear);
-        }
-    }
-
-    /** 5) 对角升降 ±1（支持从水中斜向浮出到水面/岸边，不主动规划水下斜向路径）。 */
-    private void expandDiagonalVertical(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowDiagonal() || !this.opts.allowDiagonalVertical()) {
-            return;
-        }
-        boolean startSwim = isSwimNode(x, y, z);
-        boolean startWater = isWaterBodyNode(x, y, z);
-        for (int i = 0; i < 4; i++) {
-            int dx = DIAGONAL_DX[i];
-            int dz = DIAGONAL_DZ[i];
-            int nx = x + dx;
-            int nz = z + dz;
-            if (!isColumnLoaded(nx, nz) || !isColumnLoaded(x + dx, z) || !isColumnLoaded(x, z + dz)) {
-                continue;
-            }
-
-            // 上升 +1
-            boolean ascendSupport = this.world.isWalkableOn(nx, y, nz) && !this.world.isPassable(nx, y, nz);
-            boolean ascendWater = this.opts.allowSwimming() && isSwimNode(nx, y + 1, nz);
-            if (inWorldY(y + 2) && (ascendSupport || ascendWater)
-                    && this.world.isPassable(x, y + 1, z) && this.world.isPassable(x, y + 2, z)
-                    && this.world.isPassable(x + dx, y + 1, z) && this.world.isPassable(x + dx, y + 2, z)
-                    && this.world.isPassable(x, y + 1, z + dz) && this.world.isPassable(x, y + 2, z + dz)) {
-                double clear = clearanceCost(nx, y + 1, nz);
-                if (clear >= 0.0D) {
-                    double cost;
-                    if (startWater && ascendWater) {
-                        cost = traverseCost(current, nx, y + 1, nz, SQRT_3, true) + clear;
-                    } else {
-                        cost = ActionCosts.WALK_ONE_BLOCK_COST * SQRT_2
-                                + ActionCosts.JUMP_ONE_BLOCK_COST
-                                + this.jumpPenalty + clear;
-                    }
-                    relax(current, nx, y + 1, nz, cost);
-                }
-            }
-
-            // 下降 -1（水中目标用游泳代价，落到实地才按坠落/下台阶计费）
-            boolean descendWater = this.opts.allowSwimming() && isSwimNode(nx, y - 1, nz);
-            boolean descendSupport = y - 2 >= this.bottomY && this.world.isWalkableOn(nx, y - 2, nz);
-            if (inWorldY(y - 1)
-                    && !isSubmergedNode(nx, y - 1, nz)
-                    && this.world.isPassable(x + dx, y, z) && this.world.isPassable(x + dx, y + 1, z)
-                    && this.world.isPassable(x, y, z + dz) && this.world.isPassable(x, y + 1, z + dz)
-                    && (descendWater || descendSupport)) {
-                double clear = clearanceCost(nx, y - 1, nz);
-                if (clear >= 0.0D) {
-                    double cost;
-                    if (startSwim && descendWater) {
-                        cost = traverseCost(current, nx, y - 1, nz, SQRT_3, true) + clear;
-                    } else {
-                        boolean startInWater = this.world.isWater(x, y, z);
-                        double travel = traverseCost(current, nx, y - 1, nz, SQRT_2, startInWater);
-                        cost = travel
-                                + Math.max(ActionCosts.fallCost(1), ActionCosts.CENTER_AFTER_FALL_COST)
-                                + clear;
-                    }
-                    relax(current, nx, y - 1, nz, cost);
-                }
-            }
-        }
-    }
-
-    /** 6) 立柱上搭。 */
-    private void expandPillar(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowPlace() || !inWorldY(y + 1) || y - 1 < this.bottomY) {
-            return;
-        }
-        double clear = clearanceCost(x, y + 1, z);
-        if (clear < 0.0D) {
-            return;
-        }
-        if (!this.world.isReplaceable(x, y, z)) {
-            return;
-        }
-        double placeCost = placeCostAt(x, y, z);
-        if (placeCost <= 0.0D) {
-            return;
-        }
-        boolean realSupport = this.world.isWalkableOn(x, y - 1, z);
-        boolean airSupport = !realSupport
-                && this.world.isFullyPassable(x, y - 1, z)
-                && !this.world.isWater(x, y - 1, z);
-        if (!realSupport && !airSupport) {
-            return;
-        }
-        double cost = clear + placeCost
-                + ActionCosts.JUMP_ONE_BLOCK_COST
-                + this.jumpPenalty
-                + ActionCosts.PILLAR_PENALTY;
-        relax(current, x, y + 1, z, cost);
-    }
-
-    /** 7) 向下挖。 */
-    private void expandDown(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowDownward() || !this.opts.allowBreak()) {
-            return;
-        }
-        boolean wetHere = this.world.isWater(x, y, z) || this.world.isWater(x, y + 1, z);
-        boolean wetBelow = this.world.isWater(x, y - 1, z) || this.world.isWater(x, y - 2, z);
-        if (wetHere || wetBelow) {
-            return; // 水下挖掉脚下方块会重新浮起，导致节点来回抖动
-        }
-        if (y - 2 < this.bottomY || !inWorldY(y - 1)) {
-            return;
-        }
-        double clear = passableCost(x, y - 1, z);
-        if (clear < 0.0D || !this.world.isWalkableOn(x, y - 2, z)) {
-            return;
-        }
-        relax(current, x, y - 1, z, clear + ActionCosts.WALK_OFF_BLOCK_COST);
-    }
-
-    /**
-     * 7b) 水中竖直上浮：只允许从水下向上浮回水面，不规划主动下潜或水下长距离游泳
-     * （避免 A* 选出超过氧气条的深水路线的同时，仍能把水下起点的玩家带回水面）。
-     */
-    private void expandSwimVertical(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowSwimming() || !isWaterBodyNode(x, y, z)) {
-            return;
-        }
-        if (inWorldY(y + 1) && isWaterBodyNode(x, y + 1, z)) {
-            relax(current, x, y + 1, z, traverseCost(current, x, y + 1, z, 1.0D, true));
-        }
-    }
-
-    /**
-     * 8) 跑酷跳跃（含落点放置）。
-     *
-     * <h3>间隙规则（本方法的核心约束）</h3>
-     * <table border="1">
-     *   <caption>「间隙」= 起跳格与落点格之间隔的空气格数</caption>
-     *   <tr><th>跳法</th><th>间隙</th><th>落点 dist</th><th>前置条件</th></tr>
-     *   <tr><td>走跳</td><td>1 格</td><td>2</td><td>无</td></tr>
-     *   <tr><td>疾跑跳</td><td>3 格</td><td>4</td><td>能疾跑</td></tr>
-     *   <tr><td>4 格跳</td><td>4 格</td><td>5</td>
-     *       <td>能疾跑 + 同方向平层助跑 + {@code parkourWeight >= 8}</td></tr>
-     * </table>
-     *
-     * <p>间隙和原版极限对得上：走跳 2.661 格（够跨 1 格，不够跨 2 格）、
-     * 疾跑跳 4.210 格（够跨 3 格）。
-     *
-     * <p><b>4 格跳默认不生成</b>：它必须同时满足「有助跑」与「跑酷权重 ≥ 8」，
-     * 门槛与执行层的 {@code PathExecutor} 一致（那里会拒绝 {@code jumpDist >= 4}
-     * 且权重不足的跳跃）。默认 {@code parkourWeight = 4}，所以默认配置下只会有
-     * 走跳 1 格与疾跑跳 3 格两档。
-     */
-    private void expandParkour(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowParkour() || !inWorldY(y) || !inWorldY(y + 2)) {
-            return;
-        }
-        if (!isParkourStartSuitable(x, y, z) || !this.world.isFullyPassable(x, y + 2, z)) {
-            return;
-        }
-
-        // 能疾跑才允许 3 格间隙；否则只允许走跳的 1 格。
-        int maxGap = this.opts.canSprint() ? SPRINT_JUMP_MAX_GAP : WALK_JUMP_MAX_GAP;
-        // 4 格间隙是极限跳：需要额外开启（权重门槛由 Options 派生时已吸收）
-        if (this.opts.allowExtremeParkour()) {
-            maxGap = EXTREME_JUMP_MAX_GAP;
-        }
-        int maxDist = maxGap + 1;
-
-        for (int i = 0; i < 4; i++) {
-            int dx = CARDINAL_DX[i];
-            int dz = CARDINAL_DZ[i];
-
-            boolean straightRunUp = current.previous != null
-                    && current.previous.y == y
-                    && current.x - current.previous.x == dx
-                    && current.z - current.previous.z == dz;
-
-            int verifiedMaxJump = 1;
-            for (int dist = 2; dist <= maxDist; dist++) {
-                int gap = dist - 1;
-
-                // 极限跳（4 格间隙）必须有同方向平层助跑，否则达不到那个距离。
-                if (gap > SPRINT_JUMP_MAX_GAP && !straightRunUp) {
-                    break;
-                }
-
-                int nx = x + dx * dist;
-                int nz = z + dz * dist;
-                if (!isColumnLoaded(nx, nz)) {
-                    break;
-                }
-                if (!this.world.isFullyPassable(nx, y + 1, nz) || !this.world.isFullyPassable(nx, y + 2, nz)) {
-                    break;
-                }
-                if (!isParkourGapRouteClear(x, y, z, dx, dz, dist)) {
-                    break;
-                }
-
-                // 落点格脚下没有支撑 → 向上跳（落点高一格）
-                if (!this.world.isFullyPassable(nx, y, nz)) {
-                    if (gap <= WALK_JUMP_MAX_GAP) {
-                        break; // 走跳跨不过带台阶的落点
-                    }
-                    if (dist <= MAX_PARKOUR_ASCEND_DISTANCE
-                            && this.opts.allowParkourAscend()
-                            && this.opts.canSprint()
-                            && this.world.isWalkableOn(nx, y, nz)
-                            && !this.world.isPassable(nx, y, nz)
-                            && isParkourOvershootSafe(nx + dx, y + 1, nz + dz)) {
-                        relax(current, nx, y + 1, nz,
-                                ActionCosts.SPRINT_ONE_BLOCK_COST * dist
-                                        + this.jumpPenalty
-                                        + this.weights.parkourExtraCost(dist));
-                    }
-                    break;
-                }
-
-                // 平跳落点：支撑已存在
-                if (this.world.isWalkableOn(nx, y - 1, nz)) {
-                    double clear = clearanceCost(nx, y, nz);
-                    if (clear == 0.0D && isParkourOvershootSafe(nx + dx, y, nz + dz)) {
-                        double perBlock = gap > WALK_JUMP_MAX_GAP
-                                ? ActionCosts.SPRINT_ONE_BLOCK_COST
-                                : ActionCosts.WALK_ONE_BLOCK_COST;
-                        relax(current, nx, y, nz,
-                                perBlock * dist + this.jumpPenalty
-                                        + this.weights.parkourExtraCost(dist));
-                    }
-                    break;
-                }
-
-                // 该列仍是净空的坑：记录已验证的最远跳跃距离
-                verifiedMaxJump = dist;
-            }
-
-            // 落点放置：往近处找能贴靠放下支撑的落点。
-            // 与上面的平跳走同一套间隙规则，避免放置分支绕过距离上限。
-            int placeDistMax = Math.min(verifiedMaxJump, maxDist);
-            if (this.opts.allowParkourPlace() && placeDistMax >= 2) {
-                for (int dist = placeDistMax; dist >= 2; dist--) {
-                    int gap = dist - 1;
-                    if (gap > SPRINT_JUMP_MAX_GAP && !straightRunUp) {
-                        continue; // 极限跳需要助跑
-                    }
-                    int nx = x + dx * dist;
-                    int nz = z + dz * dist;
-                    if (y - 1 < this.bottomY) {
-                        continue;
-                    }
-                    if (!isParkourOvershootSafe(nx + dx, y, nz + dz)) {
-                        continue;
-                    }
-                    if (!this.world.isReplaceable(nx, y - 1, nz)) {
-                        continue;
-                    }
-                    if (!hasParkourPlaceAnchor(nx, y - 1, nz, dx, dz)) {
-                        continue;
-                    }
-                    double placeCost = placeCostAt(nx, y - 1, nz);
-                    if (placeCost <= 0.0D) {
-                        continue;
-                    }
-                    double perBlock = gap > WALK_JUMP_MAX_GAP
-                            ? ActionCosts.SPRINT_ONE_BLOCK_COST
-                            : ActionCosts.WALK_ONE_BLOCK_COST;
-                    relax(current, nx, y, nz,
-                            perBlock * dist + placeCost + this.jumpPenalty
-                                    + this.weights.parkourExtraCost(dist)
-                                    + this.weights.parkourPlaceExtraCost());
-                    break;
-                }
-            }
-        }
-    }
-
-    /** 9) 攀爬。 */
-    private void expandClimb(PathNode current, int x, int y, int z) {
-        if (!this.opts.allowClimb() || !inWorldY(y) || !this.world.isClimbable(x, y, z)) {
-            return;
-        }
-        if (inWorldY(y + 1) && this.world.isClimbable(x, y + 1, z)) {
-            double clear = clearanceCost(x, y + 1, z);
-            if (clear >= 0.0D) {
-                relax(current, x, y + 1, z, clear + ActionCosts.CLIMB_ONE_BLOCK_COST);
-            }
-        }
-        if (y - 1 >= this.bottomY && inWorldY(y - 1) && this.world.isClimbable(x, y - 1, z)) {
-            double clear = clearanceCost(x, y - 1, z);
-            if (clear >= 0.0D) {
-                relax(current, x, y - 1, z, clear + ActionCosts.CLIMB_ONE_BLOCK_COST);
-            }
-        }
+        this.expandingCurrent = null;
     }
 
     // ================================================================
     // 松弛
     // ================================================================
 
+    /** 起点脱困豁免半径（切比雪夫格数）：允许从洞穴/屋内/树下先走到附近的地表节点。 */
+    private static final int SURFACE_START_GRACE_RADIUS = 4;
+
     /**
-     * 用 {@code moveCost} 松弛邻居。
+     * 地表模式的节点过滤：节点 Y 必须位于该列地表脚位及以上（洞穴/矿洞/被屋顶覆盖的室内
+     * 节点都低于上方支撑面，因此被拒绝）；起点周围 9x9 列豁免，便于从洞穴/屋内走出。
+     */
+    private boolean isSurfaceNodeAllowed(int x, int y, int z) {
+        if (Math.abs(x - this.startX) <= SURFACE_START_GRACE_RADIUS
+                && Math.abs(z - this.startZ) <= SURFACE_START_GRACE_RADIUS) {
+            return true;
+        }
+        int surface = this.world.surfaceFeetY(x, z);
+        return surface != PathWorldView.SURFACE_UNKNOWN && y >= surface;
+    }
+
+    /**
+     * 目标判定：普通目标沿用 {@code goal.isInGoal}；地表目标额外要求落点恰好位于目标列的
+     * 地表脚位（而不是同列洞穴或空中桥面）。
+     */
+    private boolean isGoalNode(int x, int y, int z) {
+        if (!this.goal.isInGoal(x, y, z)) {
+            return false;
+        }
+        if (this.surfaceNavigation && this.goal instanceof GoalSurfaceXZ) {
+            int surface = this.world.surfaceFeetY(x, z);
+            return surface != PathWorldView.SURFACE_UNKNOWN && y == surface;
+        }
+        return true;
+    }
+
+    /**
+     * 用一条候选边的代价松弛邻居。
      *
      * <p>与旧实现的关键差异：<b>已展开（closed）的节点不再重新打开</b>。
      * 旧代码在节点出堆后仍会因代价变优而重新入堆，而主循环又不记录「已展开」，
      * 于是同一个格子会被反复展开几十次 —— 这是节点数爆炸的直接来源。
      */
-    private void relax(PathNode current, int nx, int ny, int nz, double moveCost) {
-        if (!inWorldY(ny)) {
+    private void relaxEdge(PathNode current, Moves kind, int nx, int ny, int nz, double moveCost) {
+        if (!MovementHelper.inWorldY(this.world, ny)) {
+            return;
+        }
+        // 节点表示「脚所在的标准站位格」：可踩的低矮方块自身不能作为脚格，避免与上方标准节点形成双节点。
+        // 只拒绝“既是低矮可踩、自身又可通过”的方块（台阶/地毯/薄雪）；普通实心方块（如矿石/石头）
+        // 可被挖掘进入，必须保留为合法节点，否则挖矿目标的 GoalBlock / GoalTwoBlocks 永远不可达。
+        if ((this.world.isWalkableOn(nx, ny, nz) && this.world.isPassable(nx, ny, nz))
+                || (this.opts.allowWalkOnMagmaBlocks() && this.world.isMagmaBlock(nx, ny, nz))) {
+            return;
+        }
+        if (!MovementHelper.doorStepAllowed(this.world, current, nx, ny, nz)) {
             return;
         }
         if (!Double.isFinite(moveCost) || moveCost <= 0.0D || moveCost >= ActionCosts.COST_INF) {
@@ -1088,23 +851,48 @@ public final class PurePathSearch {
         if (this.opts.corridor() != null && !this.opts.corridor().contains(nx, ny, nz)) {
             return; // 起终点走廊外：不加入搜索
         }
+        if (this.surfaceNavigation && !this.isSurfaceNodeAllowed(nx, ny, nz)) {
+            return; // 地表模式：拒绝地下/洞穴/被覆盖层内部节点
+        }
         long key = pack(nx, ny, nz);
         if (this.closed.contains(key)) {
             return; // 已展开：不再更新，也不重新入堆
         }
-        boolean currentWater = isWaterBodyNode(current.x, current.y, current.z);
-        boolean targetWater = isWaterBodyNode(nx, ny, nz);
+        boolean currentWater = MovementHelper.isWaterBodyNode(this.world, this.moveOptions,
+                current.x, current.y, current.z);
+        boolean targetWater = MovementHelper.isWaterBodyNode(this.world, this.moveOptions, nx, ny, nz);
         double adjusted = moveCost;
         if (currentWater != targetWater) {
-            adjusted += this.waterTransitionPenalty;
+            adjusted = saturatedAdd(adjusted, this.waterTransitionPenalty);
         }
         if (currentWater && targetWater) {
-            adjusted += waterTurnPenalty(current, nx, ny, nz);
+            adjusted = saturatedAdd(adjusted, MovementHelper.waterTurnPenalty(current, nx, ny, nz));
+        }
+        if (this.context != null) {
+            // 执行反馈偏好只加在 A* 边代价上（快照在搜索开始时冻结，单次搜索保持确定性）；
+            // 与 Soprano AStarPathFinder 一致，SwimStalls/FailedMoves 的惩罚在移动定价之后叠加。
+            adjusted = saturatedAdd(adjusted,
+                    this.context.moveFailurePenalty(current.x, current.y, current.z, nx, ny, nz));
         }
         if (!Double.isFinite(adjusted) || adjusted <= 0.0D || adjusted >= ActionCosts.COST_INF) {
             return;
         }
-        double tentative = current.cost + adjusted;
+        if (this.hasFavoring) {
+            // 与 Soprano AStarPathFinder 一致：偏好折扣在移动惩罚之后、任何固定资产惩罚之前乘上，
+            // 并且只按“终点格”查一次/缓存一次（偏好只关心走到哪里，不关心从哪来）。
+            double favor = this.favorCache.get(key);
+            if (Double.isNaN(favor)) {
+                favor = this.favorings.get(key);
+                this.favorCache.put(key, favor);
+            }
+            if (favor != 1.0D) {
+                adjusted *= favor;
+            }
+        }
+        if (!Double.isFinite(adjusted) || adjusted <= 0.0D || adjusted >= ActionCosts.COST_INF) {
+            return;
+        }
+        double tentative = saturatedAdd(current.cost, adjusted);
         if (!Double.isFinite(tentative) || tentative >= ActionCosts.COST_INF) {
             return;
         }
@@ -1114,18 +902,21 @@ public final class PurePathSearch {
             neighbor = new PathNode(nx, ny, nz, this.heuristicGoal);
             neighbor.cost = tentative;
             neighbor.previous = current;
+            neighbor.moveOrdinal = kind.ordinal();
             neighbor.combinedCost = priorityOf(tentative, neighbor);
             if (!Double.isFinite(neighbor.combinedCost)) {
                 return;
             }
             this.nodes.put(key, neighbor);
             this.openSet.insert(neighbor);
+            this.noteProgress(neighbor);
             return;
         }
 
         if (tentative < neighbor.cost - EPSILON) {
             neighbor.cost = tentative;
             neighbor.previous = current;
+            neighbor.moveOrdinal = kind.ordinal();
             neighbor.combinedCost = priorityOf(tentative, neighbor);
             if (!Double.isFinite(neighbor.combinedCost)) {
                 return;
@@ -1134,368 +925,46 @@ public final class PurePathSearch {
                 this.openSet.update(neighbor);
             }
             // 不在开集且未 closed 的中间态不会出现：出堆即 closed。
+            this.noteProgress(neighbor);
         }
     }
-
     /** 开集优先键：Greedy Best-First 只看 h，否则标准 f = g + h。 */
     private double priorityOf(double g, PathNode node) {
-        return this.opts.greedyBestFirst() ? node.estimatedCostToGoal : g + node.estimatedCostToGoal;
-    }
-
-    // ================================================================
-    // 代价
-    // ================================================================
-
-    /**
-     * 本次搜索允许的最大下落格数：基础值；若带上下文且可落地水桶，则放宽到水桶上限（取大）。
-     */
-    private int maxFallLimit() {
-        int limit = this.opts.maxFallHeight();
-        if (this.context != null && this.context.canWaterBucketFall()) {
-            limit = Math.max(limit, this.context.maxFallHeightBucket());
+        double h = node.estimatedCostToGoal;
+        if (this.opts.greedyBestFirst()) {
+            return h;
         }
-        return limit;
+        if (!Double.isFinite(g) || !Double.isFinite(h)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return saturatedAdd(g, h);
     }
 
     /**
-     * 一步的水平移动代价（不含净空/放置/支撑）。
-     *
-     * <p>三档速度：水里按水速（额外加流水惩罚）、方向连续按疾跑速、其余按步速。
-     *
-     * <p><b>注意</b>：疾跑档依赖 {@code current.previous}，也就是「怎么来到当前格」。
-     * 这让边代价与历史相关，严格来说破坏了 A* 的状态马尔可夫性。
-     * 保留它是因为它真实反映了游戏物理（连续直行可以疾跑）；
-     * 代价是启发式不再严格可采纳 —— 与 {@code heuristicScale > 1} 的取舍一致。
+     * 饱和加法：任一输入非有限/溢出/和达到 {@link ActionCosts#COST_INF} 时返回 {@link ActionCosts#COST_INF}，
+     * 防止失败/卡住等大惩罚相加溢出成负数或 Infinity 后绕过松弛检查。
      */
-    private double traverseCost(PathNode current, int nx, int y, int nz, double factor, boolean forceWater) {
-        boolean water = forceWater || this.world.isWater(nx, y, nz) || this.world.isWater(nx, y + 1, nz);
-        if (water) {
-            double speed = this.context != null
-                    ? this.context.waterWalkSpeed(this.opts.allowSwimming() && this.opts.canSprint())
-                    : ((this.opts.allowSwimming() && this.opts.canSprint())
-                            ? ActionCosts.SWIM_ONE_BLOCK_COST
-                            : ActionCosts.WATER_ONE_BLOCK_COST);
-            if (isLikelyFlowingWater(nx, y, nz) || isLikelyFlowingWater(nx, y + 1, nz)) {
-                speed += FLOWING_WATER_PENALTY;
-            }
-            return speed * factor;
+    private static double saturatedAdd(double a, double b) {
+        if (!Double.isFinite(a) || !Double.isFinite(b)) {
+            return ActionCosts.COST_INF;
         }
-        // 灵魂沙减速：把速度按 1/factor 放大（上下文给出减速倍率）
-        double speedFactor = 1.0D;
-        if (this.context != null && this.world.isSoulSand(nx, y - 1, nz)) {
-            double soulSand = this.context.soulSandSpeedFactor();
-            if (soulSand > 0.0D && soulSand < 1.0D) {
-                speedFactor = 1.0D / soulSand;
-            }
+        double sum = a + b;
+        if (!Double.isFinite(sum) || sum >= ActionCosts.COST_INF) {
+            return ActionCosts.COST_INF;
         }
-        if (this.opts.canSprint() && current.previous != null
-                && current.previous.y == current.y && y == current.y) {
-            int ax = current.x - current.previous.x;
-            int az = current.z - current.previous.z;
-            int bx = nx - current.x;
-            int bz = nz - current.z;
-            double la = Math.sqrt((double) ax * ax + (double) az * az);
-            double lb = Math.sqrt((double) bx * bx + (double) bz * bz);
-            if (la > 1.0E-6D && lb > 1.0E-6D) {
-                double dot = (ax * bx + az * bz) / (la * lb);
-                if (dot > 0.7D) {
-                    return ActionCosts.SPRINT_ONE_BLOCK_COST * factor * speedFactor;
-                }
-            }
-        }
-        return ActionCosts.WALK_ONE_BLOCK_COST * factor * speedFactor;
-    }
-
-    private double traverseCost(PathNode current, int nx, int y, int nz, double factor) {
-        return traverseCost(current, nx, y, nz, factor, false);
-    }
-
-    /**
-     * 寻路允许使用的游泳节点：只允许水面层（脚在水里、头在水面以上且可穿过）。
-     * 不再生成任何水下格，避免规划出消耗氧气条的深水路线。
-     */
-    private boolean isSwimNode(int x, int y, int z) {
-        if (!this.opts.allowSwimming() || !inWorldY(y) || !inWorldY(y + 1)) {
-            return false;
-        }
-        return this.world.isWaterSurface(x, y, z)
-                && this.world.isPassable(x, y, z)
-                && this.world.isPassable(x, y + 1, z);
-    }
-
-    /** 任意水深的水体节点：仅用于水陆切换判定与“从水下上浮到水面”。 */
-    private boolean isWaterBodyNode(int x, int y, int z) {
-        if (!this.opts.allowSwimming() || !inWorldY(y) || !inWorldY(y + 1)) {
-            return false;
-        }
-        return this.world.isWater(x, y, z)
-                && this.world.isPassable(x, y, z)
-                && this.world.isPassable(x, y + 1, z);
-    }
-
-    /** 全淹没水格（脚和头都在水里）：不允许作为普通寻路节点，只能用于从水下起点上浮。 */
-    private boolean isSubmergedNode(int x, int y, int z) {
-        if (!this.opts.allowSwimming() || !inWorldY(y) || !inWorldY(y + 1)) {
-            return false;
-        }
-        return this.world.isWater(x, y, z) && this.world.isWater(x, y + 1, z);
-    }
-
-    /** 水中急转（>60°）的额外偏好惩罚；直行与 45° 斜向过渡不计。 */
-    private double waterTurnPenalty(PathNode current, int nx, int ny, int nz) {
-        if (current.previous == null || current.previous.y != current.y || ny != current.y) {
-            return 0.0D;
-        }
-        int ax = current.x - current.previous.x;
-        int az = current.z - current.previous.z;
-        int bx = nx - current.x;
-        int bz = nz - current.z;
-        if ((ax == 0 && az == 0) || (bx == 0 && bz == 0)) {
-            return 0.0D; // 竖直段不参与水平转向判断
-        }
-        double la = Math.sqrt((double) ax * ax + (double) az * az);
-        double lb = Math.sqrt((double) bx * bx + (double) bz * bz);
-        if (la < 1.0E-6D || lb < 1.0E-6D) {
-            return 0.0D;
-        }
-        double dot = (ax * bx + az * bz) / (la * lb);
-        return dot < 0.5D ? ActionCosts.WATER_TURN_PENALTY : 0.0D;
-    }
-
-    /** 该格作为脚/头空间能否通过的代价：可通 0；可挖则挖掘代价；否则 -1。 */
-    private double passableCost(int x, int y, int z) {
-        if (!inWorldY(y)) {
-            return -1.0D;
-        }
-        if (this.world.isPassable(x, y, z)) {
-            return 0.0D;
-        }
-        if (this.opts.allowBreak() && this.world.isBreakable(x, y, z)) {
-            double cost = this.context != null
-                    ? this.context.breakCostAt(this.world, x, y, z)
-                    : this.world.getBreakCost(x, y, z);
-            if (cost > 0.0D && cost < ActionCosts.COST_INF) {
-                return cost;
-            }
-        }
-        return -1.0D;
-    }
-
-    /** 脚 + 头两格的净空代价；任一不可通过返回 -1。 */
-    private double clearanceCost(int x, int y, int z) {
-        double feet = passableCost(x, y, z);
-        if (feet < 0.0D) {
-            return -1.0D;
-        }
-        double head = passableCost(x, y + 1, z);
-        if (head < 0.0D) {
-            return -1.0D;
-        }
-        return feet + head;
-    }
-
-    /**
-     * 在 (x, y, z) 放一个方块的代价；返回 {@code -1} 表示当前不允许在该处放置。
-     *
-     * <p>无上下文时用 {@code PLACE_BLOCK_COST + 权重附加}；有上下文时问它
-     * （它会额外检查流体禁放、并区分无可用方块的情况）。
-     */
-    private double placeCostAt(int x, int y, int z) {
-        if (!this.opts.allowPlace()) {
-            return -1.0D;
-        }
-        double cost;
-        if (this.context != null) {
-            cost = this.context.costOfPlacingAt(this.world, x, y, z);
-        } else {
-            cost = ActionCosts.PLACE_BLOCK_COST + this.weights.placeExtraCost();
-        }
-        if (!Double.isFinite(cost) || cost <= 0.0D || cost >= ActionCosts.COST_INF) {
-            return -1.0D;
-        }
-        return cost;
-    }
-
-    // ================================================================
-    // 世界判定辅助
-    // ================================================================
-
-    private boolean inWorldY(int y) {
-        return y >= this.bottomY && y < this.topYExclusive;
-    }
-
-    private boolean isColumnLoaded(int x, int z) {
-        return this.world.isChunkLoaded(x >> 4, z >> 4);
-    }
-
-    private boolean touchesUnloadedBorder(int x, int z) {
-        for (int i = 0; i < 4; i++) {
-            if (!this.world.isChunkLoaded((x + CARDINAL_DX[i]) >> 4, (z + CARDINAL_DZ[i]) >> 4)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean hasPlacementAnchor(int x, int y, int z) {
-        if (!inWorldY(y)) {
-            return false;
-        }
-        for (int i = 0; i < ANCHOR_DX.length; i++) {
-            int ax = x + ANCHOR_DX[i];
-            int ay = y + ANCHOR_DY[i];
-            int az = z + ANCHOR_DZ[i];
-            if (!inWorldY(ay) || !isColumnLoaded(ax, az)) {
-                continue;
-            }
-            if (this.world.isWalkableOn(ax, ay, az)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean hasParkourPlaceAnchor(int sx, int sy, int sz, int dx, int dz) {
-        for (int i = 0; i < ANCHOR_DX.length; i++) {
-            int ox = ANCHOR_DX[i];
-            int oz = ANCHOR_DZ[i];
-            if (ox == -dx && oz == -dz) {
-                continue; // 来向反方向来不及转身
-            }
-            int ax = sx + ox;
-            int ay = sy + ANCHOR_DY[i];
-            int az = sz + oz;
-            if (!inWorldY(ay) || !isColumnLoaded(ax, az)) {
-                continue;
-            }
-            if (this.world.isWalkableOn(ax, ay, az)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private int findLandingY(int nx, int y, int nz, int maxFall) {
-        int minScanY = Math.max(y - maxFall - 1, this.bottomY);
-        for (int ky = y - 1; ky >= minScanY; ky--) {
-            if (this.opts.allowSwimming() && this.world.isWaterSurface(nx, ky, nz)) {
-                int fall = y - ky;
-                if (fall < 1 || fall > maxFall) {
-                    return NO_LANDING;
-                }
-                for (int cy = ky; cy <= y + 1; cy++) {
-                    if (!this.world.isPassable(nx, cy, nz)) {
-                        return NO_LANDING;
-                    }
-                }
-                return ky;
-            }
-            if (!this.world.isWalkableOn(nx, ky, nz)) {
-                continue;
-            }
-            int landingY = ky + 1;
-            int fall = y - landingY;
-            if (fall < 1 || fall > maxFall) {
-                return NO_LANDING;
-            }
-            for (int cy = landingY; cy <= y + 1; cy++) {
-                if (!this.world.isPassable(nx, cy, nz)) {
-                    return NO_LANDING;
-                }
-            }
-            return landingY;
-        }
-        return NO_LANDING;
-    }
-
-    private boolean isParkourStartSuitable(int x, int y, int z) {
-        if (this.world.isWater(x, y, z) || this.world.isWater(x, y + 1, z)) {
-            return false;
-        }
-        if (this.world.isClimbable(x, y, z)) {
-            return false;
-        }
-        if (y - 1 >= this.bottomY) {
-            if (this.world.isClimbable(x, y - 1, z)) {
-                return false;
-            }
-            // 底部半砖/地毯/薄雪：起跳高度不足一格
-            if (this.world.isWalkableOn(x, y - 1, z) && this.world.isPassable(x, y - 1, z)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean isParkourOvershootSafe(int px, int py, int pz) {
-        return !isAvoidWalkingInto(px, py, pz) && !isAvoidWalkingInto(px, py + 1, pz);
-    }
-
-    private boolean isAvoidWalkingInto(int x, int y, int z) {
-        if (!inWorldY(y) || !isColumnLoaded(x, z)) {
-            return false;
-        }
-        if (this.world.isWater(x, y, z)) {
-            return true;
-        }
-        return !this.world.isPassable(x, y, z) && !this.world.isWalkableOn(x, y, z);
-    }
-
-    private boolean isParkourGapRouteClear(int x, int y, int z, int dx, int dz, int dist) {
-        for (int s = 1; s < dist; s++) {
-            int ix = x + dx * s;
-            int iz = z + dz * s;
-            if (!isColumnLoaded(ix, iz)
-                    || this.world.isWalkableOn(ix, y - 1, iz)
-                    || !this.world.isFullyPassable(ix, y, iz)
-                    || !this.world.isFullyPassable(ix, y + 1, iz)
-                    || !this.world.isFullyPassable(ix, y + 2, iz)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean isLikelyFlowingWater(int x, int y, int z) {
-        if (!this.world.isWater(x, y, z)) {
-            return false;
-        }
-        // 上方仍是水属于正常水下/淹没格，不按“疑似流动水”加惩罚；否则任意深度游泳会被重复计费。
-        if (this.world.isWater(x, y + 1, z)) {
-            return false;
-        }
-        if (inWorldY(y - 1) && this.world.isPassable(x, y - 1, z) && !this.world.isWater(x, y - 1, z)) {
-            return true;
-        }
-        if (!inWorldY(y + 1)) {
-            return false;
-        }
-        for (int i = 0; i < 4; i++) {
-            int ax = x + CARDINAL_DX[i];
-            int az = z + CARDINAL_DZ[i];
-            if (isColumnLoaded(ax, az) && this.world.isWater(ax, y + 1, az)) {
-                return true;
-            }
-        }
-        return false;
+        return sum < 0.0D ? 0.0D : sum;
     }
 
     // ================================================================
     // 收尾
     // ================================================================
 
-    /**
-     * 搜索被限制条件打断（节点上限 / 开放集耗尽 / 区块边界）。
-     *
-     * <p>有比起点更靠近目标的节点就返回<b>部分路径</b>，否则判失败。
-     * 这条路径是真实可走的（由 A* 的 g 值保证），执行层可以直接跟。
-     */
     private void finish(String reason) {
         PathNode best = this.bestNode;
         if (best != null && best != this.startNode && best.previous != null) {
             this.state = State.SUCCESS;
             this.result = new Result(true, true, buildPath(best), this.nodesExpanded,
-                    reason + "，返回部分路径", buildCosts(best));
+                    reason + "，返回部分路径", buildCosts(best), buildMovements(best));
         } else {
             this.state = State.FAILED;
             this.result = new Result(false, false, List.of(), this.nodesExpanded, reason, null);
@@ -1509,6 +978,33 @@ public final class PurePathSearch {
         }
         Collections.reverse(path);
         return path;
+    }
+
+    /**
+     * 沿搜索树把最终路径还原为 Movement 对象列表（与 {@link #buildPath} 等长减一）。
+     * 每条边的类型取搜索时胜出的 {@link PathNode#moveOrdinal}；边代价取累计 g 差值
+     * （包含水陆切换/转向等 A* 偏好惩罚）。
+     */
+    private List<Movement> buildMovements(PathNode end) {
+        ArrayList<Movement> edges = new ArrayList<>();
+        Moves[] kinds = MOVES;
+        for (PathNode node = end; node != null && node.previous != null; node = node.previous) {
+            PathNode prev = node.previous;
+            int ordinal = node.moveOrdinal;
+            if (ordinal < 0 || ordinal >= kinds.length) {
+                continue; // 不应发生；起点/重建异常时不伪造边
+            }
+            BlockPos from = new BlockPos(prev.x, prev.y, prev.z);
+            BlockPos to = new BlockPos(node.x, node.y, node.z);
+            Movement movement = kinds[ordinal].createMovement(from, to);
+            double edgeCost = node.cost - prev.cost;
+            if (Double.isFinite(edgeCost)) {
+                movement.overrideCost(edgeCost);
+            }
+            edges.add(movement);
+        }
+        Collections.reverse(edges);
+        return edges;
     }
 
     private double[] buildCosts(PathNode end) {
@@ -1539,6 +1035,13 @@ public final class PurePathSearch {
     public Result getResult() { return this.result; }
     public int getNodesExpanded() { return this.nodesExpanded; }
     public boolean isDone() { return this.state != State.RUNNING; }
+
+    /** 是否因时间预算耗尽而结束（用于 PathSearch 判断不要继续重试走廊阶段）。 */
+    public boolean isTimedOut() { return this.timedOut; }
+
+    /** 主/失败超时预算（纳秒，诊断/测试用）。 */
+    public long getPrimaryTimeoutNanos() { return this.primaryTimeoutNanos; }
+    public long getFailureTimeoutNanos() { return this.failureTimeoutNanos; }
 
     /** 坐标位打包：x 占 bit 38..63，z 占 bit 12..37，y 占 bit 0..11。 */
     static long pack(int x, int y, int z) {

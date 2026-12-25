@@ -55,6 +55,12 @@ public final class MovementLookahead {
     /** 代价升高的判定余量：现在要额外挖/放的代价超过原估算 + 该值才算“显著升高”。 */
     public static final double COST_INCREASE_MARGIN = 8.0D;
 
+    /** 普通疾跑跳允许的最大空隙格数（与搜索层 MovementHelper.SPRINT_JUMP_MAX_GAP 对齐）。 */
+    private static final int PARKOUR_MAX_GAP = 3;
+
+    /** 允许极限跳（跑酷权重 >= MovementWeights.MIN_EXTREME_PARKOUR_WEIGHT）时的最大空隙格数。 */
+    private static final int PARKOUR_EXTREME_MAX_GAP = 4;
+
     /** 前瞻检查结果。 */
     public static final class Verdict {
 
@@ -114,16 +120,19 @@ public final class MovementLookahead {
             BlockPos target = path.get(i);
             // 未来步的“玩家位置”用它的起点近似（下落列检查会用到）；
             // 连续搭桥链在实时世界里后续格的支撑尚未放下，改由 plannedBridgeFeasible 判定。
-            if (!isStepFeasible(world, prev, target, prev)
-                    && !isPlannedBridgeFeasible(world, path, i)) {
+            if (!isStepFeasible(world, prev, target, prev, context)
+                    && !isPlannedBridgeFeasible(world, path, i, context)) {
                 return new Verdict("前瞻路径节点失效", i, target);
             }
             double estimated = PathMoveClassifier.estimatedCost(costs, i);
-            if (!Double.isNaN(estimated)) {
+            // 只比较已知且有限的原始估算；NaN / 负数差值 / >=COST_INF 都视为“未知”，不触发基于代价的重算
+            if (Double.isFinite(estimated) && estimated >= 0.0D && estimated < ActionCosts.COST_INF) {
                 double extra = extraActionCost(world, prev, target, context);
-                if (extra > estimated + COST_INCREASE_MARGIN) {
+                if (extra >= ActionCosts.COST_INF || extra > estimated + COST_INCREASE_MARGIN) {
+                    String nowNeed = extra >= ActionCosts.COST_INF
+                            ? "现在无法完成" : "现在需 " + String.format("%.0f", extra);
                     return new Verdict("前瞻代价升高（估算 " + String.format("%.0f", estimated)
-                            + " → 现在需 " + String.format("%.0f", extra) + "）", i, target);
+                            + " → " + nowNeed + "）", i, target);
                 }
             }
         }
@@ -141,45 +150,83 @@ public final class MovementLookahead {
         if (MoveGeometry.isClimbStep(world, prev, target)) {
             return 0.0D;
         }
-        boolean allowDoors = PathingConfig.allowOpenDoors;
+        if (MoveGeometry.isSwimTarget(world, target)) {
+            return 0.0D; // 水格目标不额外挖/放（与 isStepFeasible 的判定保持一致）
+        }
+        boolean allowBreak = context != null ? context.allowBreak() : PathingConfig.allowBreak;
+        boolean allowPlace = context != null
+                ? context.allowPlace() && context.weights().placeEnabled()
+                : PathingConfig.allowPlace && PathingConfig.placeWeight > 0;
+        boolean allowMagma = allowWalkOnMagmaBlocks(context);
         double extra = 0.0D;
-        if (PathingConfig.allowBreak) {
-            extra += breakCost(world, target, allowDoors, context);
-            extra += breakCost(world, target.up(), allowDoors, context);
-            if (target.getY() > prev.getY()) {
-                // 上台阶要起跳：出发列头顶两格也可能需要挖开（执行器的 findJumpHeadroomBlocked）
-                extra += breakCost(world, prev.up(), allowDoors, context);
-                extra += breakCost(world, prev.up(2), allowDoors, context);
+        if (allowBreak) {
+            extra += breakCost(world, target, context);
+            extra += breakCost(world, target.up(), context);
+            // 上台阶时出发列头顶两格也可能需要挖开；立柱步 target == prev.up()，上面已经算过，
+            // 只有水平位移的上台阶需要补出发列（否则会把同一格重复计两次）。
+            boolean movesHorizontally = target.getX() != prev.getX() || target.getZ() != prev.getZ();
+            if (target.getY() > prev.getY() && movesHorizontally) {
+                extra += breakCost(world, prev.up(), context);
+                extra += breakCost(world, prev.up(2), context);
             }
         }
         boolean needsSupport = !MoveGeometry.isSwimTarget(world, target)
-                && !PathBlockRules.canWalkOn(world, target.down());
-        if (needsSupport && PathingConfig.allowPlace && PathingConfig.placeWeight > 0) {
+                && !PathBlockRules.canWalkOn(world, target.down(), allowMagma);
+        if (needsSupport && allowPlace) {
+            BlockPos support = target.down();
+            if (isPlacementBlocked(support, context)) {
+                return ActionCosts.COST_INF;
+            }
             if (context != null) {
-                extra += context.placeBlockCost() + context.placeBlockPenalty();
+                double placeCost = context.costOfPlacingAt(support.getX(), support.getY(), support.getZ());
+                if (!Double.isFinite(placeCost) || placeCost >= ActionCosts.COST_INF) {
+                    return ActionCosts.COST_INF;
+                }
+                extra += placeCost;
+                if (MoveGeometry.isParkourStep(prev, target)) {
+                    extra += context.weights().parkourPlaceExtraCost();
+                }
             } else {
                 extra += ActionCosts.PLACE_BLOCK_COST + MovementWeights.defaults().placeExtraCost();
             }
         }
-        return extra;
+        return Double.isFinite(extra) && extra < ActionCosts.COST_INF ? extra : ActionCosts.COST_INF;
     }
 
-    private static double breakCost(World world, BlockPos cell, boolean allowDoors, CalculationContext context) {
-        if (PathBlockRules.canWalkThrough(world, cell, allowDoors)) {
+    private static boolean allowOpenDoors(CalculationContext context) {
+        return context != null ? context.allowOpenDoors() : PathingConfig.allowOpenDoors;
+    }
+
+    private static boolean allowWalkOnMagmaBlocks(CalculationContext context) {
+        return context != null ? context.allowWalkOnMagmaBlocks() : PathingConfig.allowWalkOnMagmaBlocks;
+    }
+
+    private static boolean isPlacementBlocked(BlockPos pos, CalculationContext context) {
+        return pos != null && context != null
+                && context.isPlaceBlocked(pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    private static double breakCost(World world, BlockPos cell, CalculationContext context) {
+        if (PathBlockRules.canWalkThrough(world, cell, allowOpenDoors(context))) {
             return 0.0D;
         }
         if (!PathBlockRules.canBreak(world, cell)) {
             return 0.0D; // 不可破坏：由可行性检查负责
         }
         if (context != null) {
-            // 上下文版本的 breakCostAt 已经含 breakBlockAdditionalPenalty，不要重复加
-            double cost = context.breakCostAt(world.getBlockState(cell));
-            if (!Double.isFinite(cost) || cost < 0.0D || cost >= ActionCosts.COST_INF) {
-                return ActionCosts.BREAK_BLOCK_COST;
+            if (context.isProtectedBlock(cell.getX(), cell.getY(), cell.getZ())) {
+                return ActionCosts.COST_INF;
+            }
+            // 上下文版本的 breakCostAt 已经含 breakBlockAdditionalPenalty 与建筑逐格倍率，不要重复加
+            double cost = context.breakCostAt(world.getBlockState(cell),
+                    cell.getX(), cell.getY(), cell.getZ());
+            if (!Double.isFinite(cost) || cost <= 0.0D || cost >= ActionCosts.COST_INF) {
+                return ActionCosts.COST_INF;
             }
             return cost;
         }
-        return ActionCosts.BREAK_BLOCK_COST + ActionCosts.BREAK_ADDITIONAL_PENALTY;
+        return ActionCosts.BREAK_BLOCK_COST
+                + Math.max(0.0D, PathingConfig.breakBlockAdditionalPenalty);
     }
 
     // ---------------------------------------------------------------- 步骤可行性（原 PathController 实现）
@@ -191,14 +238,38 @@ public final class MovementLookahead {
      * 支撑/放置/立柱判定都保持不变。）
      */
     public static boolean isStepFeasible(World world, BlockPos prev, BlockPos target, BlockPos playerPos) {
-        boolean allowDoors = PathingConfig.allowOpenDoors;
-        if (MoveGeometry.isClimbStep(world, prev, target)) {
-            return canStepPassOrBreak(world, target, allowDoors)
-                    && canStepPassOrBreak(world, target.up(), allowDoors);
-        }
-        if (!canStepPassOrBreak(world, target, allowDoors)
-                || !canStepPassOrBreak(world, target.up(), allowDoors)) {
+        return isStepFeasible(world, prev, target, playerPos, null);
+    }
+
+    public static boolean isStepFeasible(World world, BlockPos prev, BlockPos target, BlockPos playerPos,
+                                         CalculationContext context) {
+        boolean allowDoors = allowOpenDoors(context);
+        boolean allowMagma = allowWalkOnMagmaBlocks(context);
+        boolean allowBreak = context != null ? context.allowBreak() : PathingConfig.allowBreak;
+        boolean allowPlace = context != null
+                ? context.allowPlace() && context.weights().placeEnabled()
+                : PathingConfig.allowPlace && PathingConfig.placeWeight > 0;
+        boolean allowParkour = context != null
+                ? context.options().allowParkour() && context.weights().parkourEnabled()
+                : PathingConfig.allowParkour && PathingConfig.parkourWeight > 0;
+        boolean allowParkourAscend = context != null
+                ? context.options().allowParkourAscend()
+                : PathingConfig.allowParkourAscend;
+        boolean allowParkourPlace = context != null
+                ? context.allowParkourPlace()
+                : (PathingConfig.allowParkour && PathingConfig.parkourWeight > 0
+                        && PathingConfig.allowParkourPlace && PathingConfig.parkourPlaceWeight > 0);
+        // 标准节点不能落在可踩的低矮方块（地毯/底部台阶/薄雪等）自身坐标里；若行进途中该格被放了
+        // 低方块，旧路径节点已不再是 pathPos 会返回的标准格，直接判定失效交给重算。
+        // 只拒绝“既是可站支撑、自身又可通过”的低矮方块；普通实心方块需要走到那里挖开（矿石/石头），
+        // 不能在这里直接判失效，否则下挖/挖穿路径永远无法执行。
+        if (PathBlockRules.canWalkOn(world, target, allowMagma)
+                && PathBlockRules.canWalkThrough(world, target, allowDoors)) {
             return false;
+        }
+        if (MoveGeometry.isClimbStep(world, prev, target)) {
+            return canStepPassOrBreak(world, target, allowDoors, allowBreak, context)
+                    && canStepPassOrBreak(world, target.up(), allowDoors, allowBreak, context);
         }
         int dx = target.getX() - prev.getX();
         int dz = target.getZ() - prev.getZ();
@@ -206,15 +277,51 @@ public final class MovementLookahead {
         int adx = Math.abs(dx);
         int adz = Math.abs(dz);
         boolean cardinal = (adx == 0) != (adz == 0);
-        // 跑酷：中间列必须净空，冲过落点一格不能是危险方块（Baritone checkOvershootSafety）
-        if (cardinal && adx + adz >= 2 && dy >= 0) {
-            if (!isParkourStepFeasible(world, prev, target)) {
+        boolean parkourStep = cardinal && adx + adz >= 2 && dy >= 0;
+        if (parkourStep) {
+            // 跑酷途中不能停下来挖/放（除 parkourPlace 落点外）：搜索层要求目标脚/头完全可穿过。
+            if (!allowParkour || (dy > 0 && !allowParkourAscend)) {
+                return false; // 禁用跑酷/上跳跑酷的任务不能保留需要跑酷的路径步
+            }
+            int gap = adx + adz - 1;
+            int parkourWeight = context != null ? context.weights().parkour() : PathingConfig.parkourWeight;
+            int maxGap = parkourWeight >= MovementWeights.MIN_EXTREME_PARKOUR_WEIGHT
+                    ? PARKOUR_EXTREME_MAX_GAP : PARKOUR_MAX_GAP;
+            if (gap > maxGap) {
+                return false;
+            }
+            if (!PathBlockRules.canFullyPassThrough(world, target)
+                    || !PathBlockRules.canFullyPassThrough(world, target.up())
+                    || (dy == 0 && !PathBlockRules.canFullyPassThrough(world, target.up(2)))) {
+                return false; // 平层跑酷搜索层还会检查落点上方第二格（y+2）净空
+            }
+            if (!isParkourStepFeasible(world, prev, target, allowDoors, allowMagma)) {
+                return false;
+            }
+        } else if (!canStepPassOrBreak(world, target, allowDoors, allowBreak, context)
+                || !canStepPassOrBreak(world, target.up(), allowDoors, allowBreak, context)) {
+            return false;
+        }
+        double fromTop = PathBlockRules.supportTopFraction(world, prev);
+        double toTop = PathBlockRules.supportTopFraction(world, target);
+        if ((target.getY() - prev.getY()) + toTop - fromTop > 1.251D) {
+            return false; // 真实高度差超过跳跃上限（如底部半砖 -> 高 1 格完整方块实为 1.5 格）
+        }
+        // 上台阶（含对角上跳，跑酷除外）：起跳列的头顶格与落点脚上方第二格也必须可通行
+        // （搜索层 applyAscend 的 headroom2 / targetApexPass，与执行器 findJumpHeadroomBlocked 一致）。
+        if (dy > 0 && (dx != 0 || dz != 0) && !parkourStep) {
+            if (!canStepPassOrBreak(world, prev.up(2), allowDoors, allowBreak, context)) {
+                return false;
+            }
+            if (!PathBlockRules.canWalkThrough(world, target.up(2), allowDoors)) {
                 return false;
             }
         }
-        // 下落：落点上方到出发层的整列必须仍可穿过（Baritone MovementFall 的 positionsToBreak）
+        // 下落：落点列从落点层到出发层+1 整列必须仍可穿过
+        // （Baritone/Soprano MovementFall.positionsToBreak 是 dest.y .. src.y+1，旧实现漏了顶格 src.y+1）
         if (cardinal && dy <= -2) {
-            int top = Math.max(prev.getY(), playerPos.getY());
+            int top = Math.max(prev.getY() + 1,
+                    playerPos != null ? playerPos.getY() : Integer.MIN_VALUE);
             for (int y = target.getY() + 2; y <= top; y++) {
                 BlockPos cell = new BlockPos(target.getX(), y, target.getZ());
                 if (!PathBlockRules.canWalkThrough(world, cell, allowDoors)) {
@@ -222,14 +329,23 @@ public final class MovementLookahead {
                 }
             }
         }
-        // 同层对角：至少一条直角边真正可穿过（执行层不会为了斜走先去挖侧边方块），避免“穿角”卡墙
-        if (adx == 1 && adz == 1 && dy == 0) {
-            BlockPos cornerA = new BlockPos(target.getX(), prev.getY(), prev.getZ());
-            BlockPos cornerB = new BlockPos(prev.getX(), prev.getY(), target.getZ());
-            boolean sideA = PathBlockRules.canWalkThrough(world, cornerA, allowDoors)
-                    && PathBlockRules.canWalkThrough(world, cornerA.up(), allowDoors);
-            boolean sideB = PathBlockRules.canWalkThrough(world, cornerB, allowDoors)
-                    && PathBlockRules.canWalkThrough(world, cornerB.up(), allowDoors);
+        // 对角（平层/升降）：至少一条直角边在整段高度上都真正可穿过
+        // （执行层不会为了斜走先去挖侧边方块；高度范围与搜索层 diagonal/ascend/descend 检查一致）
+        if (adx == 1 && adz == 1) {
+            int cornerLo = dy > 0 ? target.getY() : prev.getY();
+            int cornerHi = dy > 0 ? target.getY() + 2 : prev.getY() + 1;
+            boolean sideA = true;
+            boolean sideB = true;
+            for (int y = cornerLo; y <= cornerHi; y++) {
+                if (!PathBlockRules.canWalkThrough(world,
+                        new BlockPos(target.getX(), y, prev.getZ()), allowDoors)) {
+                    sideA = false;
+                }
+                if (!PathBlockRules.canWalkThrough(world,
+                        new BlockPos(prev.getX(), y, target.getZ()), allowDoors)) {
+                    sideB = false;
+                }
+            }
             if (!sideA && !sideB) {
                 return false;
             }
@@ -238,29 +354,31 @@ public final class MovementLookahead {
             return true;
         }
         BlockPos support = target.down();
-        if (PathBlockRules.canWalkOn(world, support)) {
+        if (PathBlockRules.canWalkOn(world, support, allowMagma)) {
             return true;
         }
-        if (cardinal && adx + adz >= 2 && dy >= 0) {
+        if (parkourStep) {
             // 跑酷落点缺支撑（parkourPlace）：默认关闭，只有权重和开关都启用时才允许
-            if (!PathingConfig.allowParkour || PathingConfig.parkourWeight <= 0
-                    || !PathingConfig.allowParkourPlace || PathingConfig.parkourPlaceWeight <= 0) {
+            if (!allowParkour || !allowParkourPlace || !allowPlace) {
                 return false;
             }
-            if (!PathingConfig.allowPlace || PathingConfig.placeWeight <= 0) {
+            if (isPlacementBlocked(support, context)) {
                 return false;
             }
             BlockState landState = world.getBlockState(support);
             if (!(landState.isAir() || landState.isReplaceable())) {
                 return false;
             }
-            return hasPlacementAnchor(world, support);
+            return hasPlacementAnchor(world, support, allowMagma);
         }
         if (cardinal && dy <= -2) {
             // 下落落点没有支撑：不做空中放置（会边掉边搭），交给局部重算
             return false;
         }
-        if (!PathingConfig.allowPlace || PathingConfig.placeWeight <= 0) {
+        if (!allowPlace) {
+            return false;
+        }
+        if (isPlacementBlocked(support, context)) {
             return false;
         }
         BlockState supportState = world.getBlockState(support);
@@ -274,14 +392,14 @@ public final class MovementLookahead {
             if (!supportState.isReplaceable()) {
                 return false;
             }
-            if (PathBlockRules.canWalkOn(world, support.down())) {
+            if (PathBlockRules.canWalkOn(world, support.down(), allowMagma)) {
                 return true;
             }
             // 连续垫脚上搭：上一层立柱方块在实时世界尚未放置时，脚下仍读作空气
             BlockState belowState = world.getBlockState(support.down());
             return belowState.isAir() || belowState.isReplaceable();
         }
-        return hasPlacementAnchor(world, support);
+        return hasPlacementAnchor(world, support, allowMagma);
     }
 
     /**
@@ -292,14 +410,24 @@ public final class MovementLookahead {
      * <p>与搜索层 {@code PurePathSearch.canBridgeTo} 的连续搭桥规则一致，避免把正常的
      * 搭桥链误判成“路径节点失效”而触发无意义的重算。
      */
-    private static boolean isPlannedBridgeFeasible(World world, List<BlockPos> path, int index) {
-        if (!PathingConfig.allowPlace || PathingConfig.placeWeight <= 0) {
+    private static boolean isPlannedBridgeFeasible(World world, List<BlockPos> path, int index,
+                                                    CalculationContext context) {
+        boolean allowPlace = context != null
+                ? context.allowPlace() && context.weights().placeEnabled()
+                : PathingConfig.allowPlace && PathingConfig.placeWeight > 0;
+        if (!allowPlace) {
             return false;
         }
-        boolean allowDoors = PathingConfig.allowOpenDoors;
+        boolean allowBreak = context != null ? context.allowBreak() : PathingConfig.allowBreak;
+        boolean allowDoors = allowOpenDoors(context);
+        boolean allowMagma = allowWalkOnMagmaBlocks(context);
         BlockPos target = path.get(index);
-        if (!canStepPassOrBreak(world, target, allowDoors)
-                || !canStepPassOrBreak(world, target.up(), allowDoors)) {
+        if (PathBlockRules.canWalkOn(world, target, allowMagma)
+                && PathBlockRules.canWalkThrough(world, target, allowDoors)) {
+            return false; // 节点格本身被放了低矮可踩方块：不是合法标准节点，应重算而不是当搭桥链放行
+        }
+        if (!canStepPassOrBreak(world, target, allowDoors, allowBreak, context)
+                || !canStepPassOrBreak(world, target.up(), allowDoors, allowBreak, context)) {
             return false;
         }
         for (int j = index; j >= 1; j--) {
@@ -314,9 +442,9 @@ public final class MovementLookahead {
             if (!PathBlockRules.isReplaceable(world.getBlockState(support))) {
                 return false;
             }
-            if (PathBlockRules.canWalkOn(world, support)
-                    || hasPlacementAnchor(world, support)) {
-                return true;
+            if (PathBlockRules.canWalkOn(world, support, allowMagma)
+                    || hasPlacementAnchor(world, support, allowMagma)) {
+                return !isPlacementBlocked(support, context);
             }
         }
         return false;
@@ -327,6 +455,12 @@ public final class MovementLookahead {
      * 冲过落点一格不能是危险方块（岩浆/仙人掌/火等）。
      */
     public static boolean isParkourStepFeasible(World world, BlockPos prev, BlockPos target) {
+        return isParkourStepFeasible(world, prev, target,
+                PathingConfig.allowOpenDoors, PathingConfig.allowWalkOnMagmaBlocks);
+    }
+
+    private static boolean isParkourStepFeasible(World world, BlockPos prev, BlockPos target,
+                                                 boolean allowDoors, boolean allowMagma) {
         int dirX = Integer.signum(target.getX() - prev.getX());
         int dirZ = Integer.signum(target.getZ() - prev.getZ());
         int dist = Math.abs(target.getX() - prev.getX()) + Math.abs(target.getZ() - prev.getZ());
@@ -337,28 +471,61 @@ public final class MovementLookahead {
                     || !PathBlockRules.canFullyPassThrough(world, feet.up(2))) {
                 return false;
             }
+            // 搜索层 isParkourGapRouteClear 还要求中间列脚下没有可站立面（会绊住/需要绕开）
+            if (PathBlockRules.canWalkOn(world, feet.down(), allowMagma)) {
+                return false;
+            }
         }
         BlockPos over = new BlockPos(target.getX() + dirX, target.getY(), target.getZ() + dirZ);
-        if (PathBlockRules.isHazardous(world.getBlockState(over))
-                || PathBlockRules.isHazardous(world.getBlockState(over.up()))) {
+        // 冲过落点一格不能是水/危险方块/实心障碍（对齐搜索层 isParkourOvershootSafe 的 avoidWalkingInto）
+        return isOvershootSafe(world, over, allowDoors, allowMagma)
+                && isOvershootSafe(world, over.up(), allowDoors, allowMagma);
+    }
+
+    /** 跑酷冲过落点格是否安全：水、危险方块与既不可穿也不可站的实心障碍都算不安全。 */
+    private static boolean isOvershootSafe(World world, BlockPos pos, boolean allowDoors, boolean allowMagma) {
+        BlockState state = world.getBlockState(pos);
+        if (PathBlockRules.avoidWalkingInto(state, allowMagma)) {
+            return false;
+        }
+        return PathBlockRules.canWalkThrough(world, pos, allowDoors)
+                || PathBlockRules.canWalkOn(world, pos, allowMagma);
+    }
+
+    /** 该格现在能“穿过去”或者能挖掉（挖是允许的）。 */
+    public static boolean canStepPassOrBreak(World world, BlockPos pos, boolean allowDoors) {
+        return canStepPassOrBreak(world, pos, allowDoors, PathingConfig.allowBreak);
+    }
+
+    public static boolean canStepPassOrBreak(World world, BlockPos pos, boolean allowDoors, boolean allowBreak) {
+        return canStepPassOrBreak(world, pos, allowDoors, allowBreak, null);
+    }
+
+    public static boolean canStepPassOrBreak(World world, BlockPos pos, boolean allowDoors,
+                                             boolean allowBreak, CalculationContext context) {
+        if (PathBlockRules.canWalkThrough(world, pos, allowDoors)) {
+            return true;
+        }
+        if (!allowBreak || !PathBlockRules.canBreak(world, pos)) {
+            return false;
+        }
+        if (context != null && context.isProtectedBlock(pos.getX(), pos.getY(), pos.getZ())) {
             return false;
         }
         return true;
     }
 
-    /** 该格现在能“穿过去”或者能挖掉（挖是允许的）。 */
-    public static boolean canStepPassOrBreak(World world, BlockPos pos, boolean allowDoors) {
-        return PathBlockRules.canWalkThrough(world, pos, allowDoors)
-                || (PathingConfig.allowBreak && PathBlockRules.canBreak(world, pos));
-    }
-
     /** 支撑方块四周是否有可站立的贴靠锚点（放置支撑/跑酷落点放置用）。 */
     public static boolean hasPlacementAnchor(World world, BlockPos support) {
+        return hasPlacementAnchor(world, support, PathingConfig.allowWalkOnMagmaBlocks);
+    }
+
+    public static boolean hasPlacementAnchor(World world, BlockPos support, boolean allowMagma) {
         for (Direction side : Direction.values()) {
             if (side == Direction.UP) {
                 continue;
             }
-            if (PathBlockRules.canWalkOn(world, support.offset(side))) {
+            if (PathBlockRules.canWalkOn(world, support.offset(side), allowMagma)) {
                 return true;
             }
         }

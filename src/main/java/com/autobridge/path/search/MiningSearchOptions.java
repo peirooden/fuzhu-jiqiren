@@ -1,5 +1,8 @@
 package com.autobridge.path.search;
 
+import java.util.Collection;
+import java.util.List;
+
 import com.autobridge.path.cost.CalculationContext;
 
 import net.minecraft.util.math.BlockPos;
@@ -37,8 +40,15 @@ public final class MiningSearchOptions {
     /** 挖矿快速搜索：加权 A* + 移动子集（保留搭桥/立柱，不跑酷）+ 小包围盒 + 节点上限。 */
     public static PurePathSearch.Options fast(CalculationContext context, BlockPos start, BlockPos target,
                                               int maxFallHeight, double heuristicScale) {
+        return fast(context, start, target == null ? List.of() : List.of(target), maxFallHeight, heuristicScale);
+    }
+
+    /** 挖矿快速搜索（GoalComposite 多候选目标版本）：包围盒覆盖起点与全部候选目标。 */
+    public static PurePathSearch.Options fast(CalculationContext context, BlockPos start,
+                                              Collection<BlockPos> targets,
+                                              int maxFallHeight, double heuristicScale) {
         Basis b = Basis.of(context);
-        PurePathSearch.Bounds bounds = PurePathSearch.Bounds.around(start, target, FAST_BOX_MARGIN);
+        PurePathSearch.Bounds bounds = PurePathSearch.Bounds.aroundTargets(start, targets, FAST_BOX_MARGIN);
         double weight = Double.isFinite(heuristicScale) && heuristicScale > 0.0D
                 ? heuristicScale : FAST_HEURISTIC_SCALE;
         return new PurePathSearch.Options(
@@ -59,14 +69,25 @@ public final class MiningSearchOptions {
                 b.canSprint,
                 bounds,
                 null,
-                false);                // 加权 A*：f = g + W·h
+                false,                 // 加权 A*：f = g + W·h
+                b.allowWalkOnMagmaBlocks,
+                false,
+                List.of());
     }
 
     /** 回退完整 A*：恢复完整移动类型，权重仍使用挖矿专用权重，包围盒扩大到 {@value #FALLBACK_BOX_MARGIN} 格。 */
     public static PurePathSearch.Options full(CalculationContext context, BlockPos start, BlockPos target,
                                               int maxSearchNodes, int maxFallHeight, double heuristicScale) {
+        return full(context, start, target == null ? List.of() : List.of(target),
+                maxSearchNodes, maxFallHeight, heuristicScale);
+    }
+
+    /** 回退完整 A*（GoalComposite 多候选目标版本）：包围盒覆盖起点与全部候选目标。 */
+    public static PurePathSearch.Options full(CalculationContext context, BlockPos start,
+                                              Collection<BlockPos> targets,
+                                              int maxSearchNodes, int maxFallHeight, double heuristicScale) {
         PurePathSearch.Options base = PurePathSearch.Options.from(context, maxSearchNodes, maxFallHeight);
-        PurePathSearch.Bounds bounds = PurePathSearch.Bounds.around(start, target, FALLBACK_BOX_MARGIN);
+        PurePathSearch.Bounds bounds = PurePathSearch.Bounds.aroundTargets(start, targets, FALLBACK_BOX_MARGIN);
         double weight = Double.isFinite(heuristicScale) && heuristicScale > 0.0D
                 ? heuristicScale : FAST_HEURISTIC_SCALE;
         return new PurePathSearch.Options(
@@ -87,18 +108,23 @@ public final class MiningSearchOptions {
                 base.canSprint(),
                 bounds,
                 null,
-                false);
+                false,
+                base.allowWalkOnMagmaBlocks(),
+                false,
+                base.previousPath());
     }
 
     private record Basis(boolean allowDiagonal, boolean allowDiagonalVertical, boolean allowPlace,
                          boolean allowBreak, boolean allowDownward, boolean allowClimb, boolean allowSwimming,
-                         boolean canSprint) {
+                         boolean canSprint, boolean allowWalkOnMagmaBlocks) {
 
         static Basis of(CalculationContext context) {
             if (context == null) {
-                return new Basis(true, true, true, true, true, true, true, true);
+                // 与 PurePathSearch.Options.defaults() 一致：默认不允许踩岩浆块。
+                return new Basis(true, true, true, true, true, true, true, true, false);
             }
             boolean canSprint = context.canSprint();
+            boolean canSwim = context.canSwim();
             return new Basis(
                     context.options().allowDiagonal(),
                     context.options().allowDiagonalVertical(),
@@ -107,8 +133,9 @@ public final class MiningSearchOptions {
                     context.options().allowBreak(),
                     context.options().allowDownward(),
                     context.options().allowClimb(),
-                    context.options().allowSwimming() && canSprint,
-                    canSprint);
+                    canSwim,
+                    canSprint,
+                    context.options().allowWalkOnMagmaBlocks());
         }
     }
 }

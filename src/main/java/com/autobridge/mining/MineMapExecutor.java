@@ -1,6 +1,7 @@
 package com.autobridge.mining;
 
 import com.autobridge.api.Services;
+import com.autobridge.config.PathingConfig;
 import com.autobridge.path.PathController;
 
 import net.minecraft.client.MinecraftClient;
@@ -8,6 +9,7 @@ import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.World;
 
 /**
  * 地图右键「寻路并自动挖矿」的过渡执行器（独立于地图界面，便于复用/控制桥调用）。
@@ -78,7 +80,12 @@ public final class MineMapExecutor {
             String status = PathController.INSTANCE.getStatusText();
             return status == null || status.isEmpty() ? "无法开始区域挖矿" : status;
         }
-        if (!PathController.INSTANCE.startGoto(this.center)) {
+        // 目标较远时先用寻路前往地图点：主世界默认走地表模式，靠近后切换为挖矿专用搜索
+        boolean started = PathingConfig.surfaceNavigation
+                && client.world.getRegistryKey() == World.OVERWORLD
+                ? Services.pathing().startSurfaceGoto(center.getX(), center.getZ(), center.getY())
+                : PathController.INSTANCE.startGoto(this.center);
+        if (!started) {
             String status = PathController.INSTANCE.getStatusText();
             return status == null || status.isEmpty() ? "无法前往该位置" : status;
         }

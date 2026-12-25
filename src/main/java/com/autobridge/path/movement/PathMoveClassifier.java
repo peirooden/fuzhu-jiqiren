@@ -1,11 +1,11 @@
 package com.autobridge.path.movement;
 
-import java.util.List;
-
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 
+import com.autobridge.path.cost.CalculationContext;
 import com.autobridge.path.model.PathBlockRules;
+
 /**
  * 移动类型分类器：从相邻路径点 + 当前世界状态推导 {@link PathMoveType}。
  *
@@ -23,6 +23,13 @@ public final class PathMoveClassifier {
      * 由世界状态分类；结果永不返回 {@code null}（无法归类时返回 {@link PathMoveType#UNKNOWN}）。
      */
     public static PathMoveType classify(World world, BlockPos from, BlockPos to) {
+        return classify(world, from, to, null);
+    }
+
+    /**
+     * 由世界状态分类，使用冻结任务上下文里的岩浆块行走选项；没有上下文时退回全局配置。
+     */
+    public static PathMoveType classify(World world, BlockPos from, BlockPos to, CalculationContext context) {
         if (world == null || from == null || to == null || from.equals(to)) {
             return PathMoveType.UNKNOWN;
         }
@@ -52,7 +59,8 @@ public final class PathMoveClassifier {
         PathMoveType geometric;
         if (MoveGeometry.isParkourStep(from, to)) {
             BlockPos support = to.down();
-            if (!MoveGeometry.isSwimTarget(world, to) && !PathBlockRules.canWalkOn(world, support)) {
+            if (!MoveGeometry.isSwimTarget(world, to)
+                    && !PathBlockRules.canWalkOn(world, support, Movement.allowWalkOnMagmaBlocks(context))) {
                 geometric = PathMoveType.PARKOUR_PLACE;
             } else if (dy > 0) {
                 geometric = PathMoveType.PARKOUR_ASCEND;
@@ -91,33 +99,17 @@ public final class PathMoveClassifier {
         return geometric;
     }
 
-    /**
-     * 取路径上第 {@code index} 个移动（{@code path[index-1] -> path[index]}）。
-     *
-     * @param costs 搜索给出的每个位置累计代价（可为 {@code null} 或长度不足 → 估算代价记为未知）
-     * @return 移动描述；路径为空/下标越界时返回 {@code null}
-     */
-    public static PathMove moveAt(World world, List<BlockPos> path, int index, double[] costs, BlockPos playerPos) {
-        if (path == null || index < 0 || index >= path.size()) {
-            return null;
-        }
-        BlockPos to = path.get(index);
-        BlockPos from = index > 0 ? path.get(index - 1) : (playerPos != null ? playerPos : to);
-        double cost = estimatedCost(costs, index);
-        return new PathMove(from, to, classify(world, from, to), index, cost);
-    }
-
-    /** 由累计代价数组取第 {@code index} 步的估算代价；取不到返回 {@link PathMove#COST_UNKNOWN}。 */
+    /** 由累计代价数组取第 {@code index} 步的估算代价；取不到返回 {@link Double#NaN}。 */
     public static double estimatedCost(double[] costs, int index) {
         if (costs == null || index < 1 || index >= costs.length) {
-            return PathMove.COST_UNKNOWN;
+            return Double.NaN;
         }
         double now = costs[index];
         double prev = costs[index - 1];
         if (!Double.isFinite(now) || !Double.isFinite(prev)) {
-            return PathMove.COST_UNKNOWN;
+            return Double.NaN;
         }
         double diff = now - prev;
-        return diff >= 0.0D ? diff : PathMove.COST_UNKNOWN;
+        return diff >= 0.0D ? diff : Double.NaN;
     }
 }

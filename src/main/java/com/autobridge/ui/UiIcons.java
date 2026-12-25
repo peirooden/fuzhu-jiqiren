@@ -3,11 +3,11 @@ package com.autobridge.ui;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.util.Identifier;
 
-/** Conflux Map 风格的白色 alpha 遮罩图标（运行时按主题色染色）。 */
+/** AbridgeMap 风格的白色 alpha 遮罩图标（运行时按主题色染色）。 */
 public final class UiIcons {
 
     private static final String NAMESPACE = "autobridge_special";
-    private static final String BASE = "textures/gui/conflux/";
+    private static final String BASE = "textures/gui/abridgemap/";
 
     public static final Identifier NAV_GOTO = tex("map_coordinate_jump");
     public static final Identifier NAV_ENTITIES = tex("group_view");

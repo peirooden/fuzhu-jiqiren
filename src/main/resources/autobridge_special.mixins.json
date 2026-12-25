@@ -4,6 +4,7 @@
   "package": "com.autobridge.mixin",
   "compatibilityLevel": "JAVA_17",
   "client": [
+    "AbstractSignEditScreenAccessor",
     "CameraMixin",
     "ClientPlayerEntityMixin",
     "ClientPlayerInteractionManagerMixin",

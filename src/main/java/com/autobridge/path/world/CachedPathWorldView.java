@@ -18,8 +18,9 @@ import com.autobridge.path.process.ChunkExplorationView;
  * <ul>
  *   <li>覆盖范围不再局限于一次主线程捕获的矩形区域，而是缓存里所有已探索区块（长距离视图，区块间自然连通，
  *       未缓存的区块形成“墙”）；</li>
- *   <li>不保存逐格挖掘代价与灵魂沙/岩浆块信息：{@link #getBreakCost} 对可破坏格返回接口默认基础值
- *       {@link ActionCosts#BREAK_BLOCK_COST}；精确耗时应通过 {@code CalculationContext} 或实时快照视图获取；</li>
+ *   <li>不保存逐格挖掘代价：{@link #getBreakCost} 对可破坏格返回接口默认基础值
+ *       {@link ActionCosts#BREAK_BLOCK_COST}；精确耗时应通过 {@code CalculationContext} 或实时快照视图获取；
+ *       灵魂沙、岩浆块位与可直走楼梯信息随区块数据一起持久化；</li>
  *   <li>缓存数据是捕获时刻的切片：之后的方块变化需由 {@code WorldCacheService.invalidateChunk} 失效并重捕。</li>
  * </ul>
  */
@@ -121,15 +122,51 @@ public final class CachedPathWorldView implements PathWorldView, ChunkExploratio
     }
 
     @Override
+    public int doorAxis(int x, int y, int z) {
+        PathChunkData chunk = chunkAt(x, y, z);
+        return chunk == null ? 0 : chunk.doorAxisLocal(x & 15, y, z & 15);
+    }
+
+    @Override
+    public int surfaceOffset16(int x, int y, int z) {
+        PathChunkData chunk = chunkAt(x, y, z);
+        return chunk == null ? 0 : chunk.surfaceOffset16Local(x & 15, y, z & 15);
+    }
+
+    @Override
     public boolean isClimbable(int x, int y, int z) {
         PathChunkData chunk = chunkAt(x, y, z);
         return chunk != null && chunk.isClimbableLocal(x & 15, y, z & 15);
     }
 
     @Override
+    public boolean isSoulSand(int x, int y, int z) {
+        PathChunkData chunk = chunkAt(x, y, z);
+        return chunk != null && chunk.isSoulSandLocal(x & 15, y, z & 15);
+    }
+
+    @Override
+    public boolean isMagmaBlock(int x, int y, int z) {
+        PathChunkData chunk = chunkAt(x, y, z);
+        return chunk != null && chunk.isMagmaBlockLocal(x & 15, y, z & 15);
+    }
+
+    @Override
+    public boolean isStairWalkUp(int x, int y, int z, int stepX, int stepZ) {
+        PathChunkData chunk = chunkAt(x, y, z);
+        return chunk != null && chunk.isStairWalkUpLocal(x & 15, y, z & 15, stepX, stepZ);
+    }
+
+    @Override
     public boolean isWaterSurface(int x, int y, int z) {
         PathChunkData chunk = chunkAt(x, y, z);
         return chunk != null && chunk.isWaterSurfaceLocal(x & 15, y, z & 15);
+    }
+
+    @Override
+    public int surfaceFeetY(int x, int z) {
+        PathChunkData chunk = this.chunks.get(PathChunkData.chunkKey(x >> 4, z >> 4));
+        return chunk == null ? SURFACE_UNKNOWN : chunk.surfaceFeetYLocal(x & 15, z & 15);
     }
 
     @Override

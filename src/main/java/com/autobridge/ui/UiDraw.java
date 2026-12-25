@@ -52,35 +52,39 @@ public final class UiDraw {
         return mx >= x && my >= y && mx < x + w && my < y + h;
     }
 
-    /** 填充圆角矩形（像素级阶梯圆角，颜色支持 ARGB 半透明）。 */
-    public static void roundedRect(DrawContext ctx, int x, int y, int w, int h, int radius, int color) {
+    /** 原版 Minecraft 风格像素切口矩形：大面板切 2px 角，小控件切 1px 角。 */
+    public static void pixelRect(DrawContext ctx, int x, int y, int w, int h, int color) {
         if (w <= 0 || h <= 0) {
             return;
         }
-        int r = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
-        if (r == 0) {
+        if (w <= 2 || h <= 2) {
             ctx.fill(x, y, x + w, y + h, color);
             return;
         }
-        ctx.fill(x + r, y, x + w - r, y + h, color);
-        ctx.fill(x, y + r, x + r, y + h - r, color);
-        ctx.fill(x + w - r, y + r, x + w, y + h - r, color);
-        for (int i = 0; i < r; i++) {
-            double dy = r - i - 0.5D;
-            int inset = (int) Math.ceil(r - Math.sqrt(Math.max(0.0D, (double) r * r - dy * dy)));
-            int row = i;
-            if (inset < r) {
-                ctx.fill(x + inset, y + row, x + r, y + row + 1, color);
-                ctx.fill(x + w - r, y + row, x + w - inset, y + row + 1, color);
-                ctx.fill(x + inset, y + h - 1 - row, x + r, y + h - row, color);
-                ctx.fill(x + w - r, y + h - 1 - row, x + w - inset, y + h - row, color);
-            }
+        int n = (w >= 10 && h >= 10) ? 2 : 1;
+        if (w <= n * 2 || h <= n * 2) {
+            n = 1;
         }
+        // 阶梯像素切口
+        for (int i = 0; i < n; i++) {
+            int inset = n - i;
+            ctx.fill(x + inset, y + i, x + w - inset, y + i + 1, color);
+            ctx.fill(x + inset, y + h - 1 - i, x + w - inset, y + h - i, color);
+        }
+        ctx.fill(x, y + n, x + w, y + h - n, color);
+    }
+
+    /** 原版 Minecraft 风格直角像素矩形（忽略 radius 参数，保留旧调用兼容）。 */
+    public static void roundedRect(DrawContext ctx, int x, int y, int w, int h, int radius, int color) {
+        pixelRect(ctx, x, y, w, h, color);
     }
 
     public static void shadow(DrawContext ctx, int x, int y, int w, int h, int radius) {
-        roundedRect(ctx, x, y + 3, w, h, radius, withAlpha(0x120E24, 0x16));
-        roundedRect(ctx, x + 2, y + 1, w - 4, h, radius, withAlpha(0x120E24, 0x10));
+        if (w <= 2 || h <= 2) {
+            return;
+        }
+        ctx.fill(x + 2, y + h, x + w, y + h + 1, UiTheme.SHADOW);
+        ctx.fill(x + w, y + 2, x + w + 1, y + h + 1, UiTheme.SHADOW);
     }
 
     public static void card(DrawContext ctx, int x, int y, int w, int h) {
@@ -88,14 +92,45 @@ public final class UiDraw {
     }
 
     public static void card(DrawContext ctx, int x, int y, int w, int h, int fill) {
-        shadow(ctx, x, y, w, h, UiTheme.RADIUS_CARD);
-        roundedRect(ctx, x, y, w, h, UiTheme.RADIUS_CARD, UiTheme.BORDER);
-        roundedRect(ctx, x + 1, y + 1, w - 2, h - 2, Math.max(0, UiTheme.RADIUS_CARD - 1), fill);
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        // 原版面板：像素切口外框 + 内层切角 + 2px 高光/阴影倒角
+        pixelRect(ctx, x, y, w, h, UiTheme.BORDER);
+        if (w > 2 && h > 2) {
+            pixelRect(ctx, x + 1, y + 1, w - 2, h - 2, fill);
+            if (w > 12 && h > 12) {
+                ctx.fill(x + 4, y + 1, x + w - 4, y + 3, UiTheme.BEVEL_LIGHT);
+                ctx.fill(x + 1, y + 4, x + 3, y + h - 4, UiTheme.BEVEL_LIGHT);
+                ctx.fill(x + 4, y + h - 3, x + w - 4, y + h - 1, UiTheme.BEVEL_DARK);
+                ctx.fill(x + w - 3, y + 4, x + w - 1, y + h - 4, UiTheme.BEVEL_DARK);
+                // 角部像素点缀，让边缘阶梯更明显
+                ctx.fill(x + 3, y + 3, x + 4, y + 4, UiTheme.BEVEL_LIGHT);
+                ctx.fill(x + w - 4, y + 3, x + w - 3, y + 4, UiTheme.BEVEL_DARK);
+                ctx.fill(x + 3, y + h - 4, x + 4, y + h - 3, UiTheme.BEVEL_DARK);
+                ctx.fill(x + w - 4, y + h - 4, x + w - 3, y + h - 3, UiTheme.BEVEL_DARK);
+            }
+        }
+    }
+
+    public static void divider(DrawContext ctx, int x, int y, int w) {
+        ctx.fill(x, y, x + w, y + 1, UiTheme.BORDER_STRONG);
+        ctx.fill(x, y + 1, x + w, y + 2, UiTheme.BEVEL_LIGHT);
     }
 
     public static void cardTitle(DrawContext ctx, TextRenderer tr, int x, int y, String title) {
         roundedRect(ctx, x, y + 1, 3, 11, 1, UiTheme.ACCENT);
         ctx.drawText(tr, title, x + 8, y, UiTheme.TEXT, false);
+    }
+
+    /** Pro Console 卡片标题：主中文标题 + 英文小字副标。 */
+    public static void cardTitle(DrawContext ctx, TextRenderer tr, int x, int y, String title, String english) {
+        roundedRect(ctx, x, y + 1, 3, 11, 1, UiTheme.ACCENT);
+        ctx.drawText(tr, title, x + 8, y, UiTheme.TEXT, false);
+        if (english != null && !english.isEmpty()) {
+            int titleW = tr.getWidth(title);
+            ctx.drawText(tr, " " + english, x + 11 + titleW, y + 1, UiTheme.MUTED, false);
+        }
     }
 
     public static void cardTitle(DrawContext ctx, TextRenderer tr, net.minecraft.util.Identifier icon,
@@ -114,40 +149,77 @@ public final class UiDraw {
         }
     }
 
+    /** Pro Console 图标标题：中文主标题 + 小号英文副标。 */
+    public static void cardTitle(DrawContext ctx, TextRenderer tr, net.minecraft.util.Identifier icon,
+                                 int x, int y, String title, String english, int iconColor) {
+        if (icon != null) {
+            UiIcons.draw(ctx, icon, x, y - 1, 12, iconColor);
+            ctx.drawText(tr, title, x + 16, y, UiTheme.TEXT, false);
+            if (english != null && !english.isEmpty()) {
+                drawTextScaled(ctx, tr, english, x + 16 + tr.getWidth(title) + 7, y + 2, 0.72F, UiTheme.MUTED);
+            }
+        } else {
+            roundedRect(ctx, x, y + 1, 3, 11, 1, iconColor);
+            ctx.drawText(tr, title, x + 8, y, UiTheme.TEXT, false);
+        }
+    }
+
     public static void progressBar(DrawContext ctx, int x, int y, int w, int h, float frac, int color) {
         float f = Math.max(0.0F, Math.min(1.0F, frac));
-        roundedRect(ctx, x, y, w, h, h / 2, UiTheme.CHART_GRID);
+        ctx.fill(x - 1, y - 1, x + w + 1, y + h + 1, UiTheme.BORDER);
+        ctx.fill(x, y, x + w, y + h, UiTheme.CHART_GRID);
         int fw = Math.round(w * f);
         if (fw > 0) {
-            roundedRect(ctx, x, y, Math.max(Math.min(h, w), fw), h, h / 2, color);
+            ctx.fill(x, y, x + Math.max(2, fw), y + h, color);
+            if (h > 2) {
+                ctx.fill(x, y, x + Math.max(2, fw), y + 1, UiTheme.BEVEL_LIGHT);
+            }
         }
     }
 
     public static void chip(DrawContext ctx, TextRenderer tr, int x, int y, String text, int bg, int fg) {
-        int w = tr.getWidth(text) + 12;
-        int h = 16;
-        roundedRect(ctx, x, y, w, h, 8, bg);
-        ctx.drawText(tr, text, x + 6, y + (h - 8) / 2, fg, false);
+        int w = tr.getWidth(text) + 10;
+        int h = 14;
+        ctx.fill(x, y, x + w, y + h, UiTheme.BORDER_STRONG);
+        ctx.fill(x + 1, y + 1, x + w - 1, y + h - 1, bg);
+        ctx.drawText(tr, text, x + 5, y + (h - 8) / 2, fg, false);
+    }
+
+    /** 原版风格按钮：像素切口外框 + 左上高光 + 右下暗边。 */
+    private static void drawVanillaButton(DrawContext ctx, int x, int y, int w, int h, int fill) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        pixelRect(ctx, x, y, w, h, UiTheme.BORDER);
+        if (w > 2 && h > 2) {
+            pixelRect(ctx, x + 1, y + 1, w - 2, h - 2, fill);
+            if (w > 12 && h > 12) {
+                ctx.fill(x + 4, y + 1, x + w - 4, y + 3, UiTheme.BEVEL_LIGHT);
+                ctx.fill(x + 1, y + 4, x + 3, y + h - 4, UiTheme.BEVEL_LIGHT);
+                ctx.fill(x + 4, y + h - 3, x + w - 4, y + h - 1, UiTheme.BEVEL_DARK);
+                ctx.fill(x + w - 3, y + 4, x + w - 1, y + h - 4, UiTheme.BEVEL_DARK);
+            }
+        }
     }
 
     public static void pillButton(DrawContext ctx, TextRenderer tr, int x, int y, int w, int h, String label,
                                   int fill, int fg, boolean disabled, int shadowColor) {
-        if (!disabled && shadowColor != 0) {
-            roundedRect(ctx, x, y + 2, w, h, h / 2, shadowColor);
-        }
-        roundedRect(ctx, x, y, w, h, h / 2, fill);
+        drawVanillaButton(ctx, x, y, w, h, disabled ? UiTheme.CARD_ALT : fill);
         int tw = tr.getWidth(label);
-        ctx.drawText(tr, tr.trimToWidth(label, Math.max(0, w - 8)),
-                x + Math.max(4, (w - tw) / 2), y + (h - 8) / 2, fg, false);
+        String shown = tr.trimToWidth(label, Math.max(0, w - 8));
+        int textX = x + Math.max(4, (w - tw) / 2);
+        int textY = y + (h - 8) / 2;
+        ctx.drawText(tr, shown, textX, textY, fg, true);
     }
 
     public static void ghostButton(DrawContext ctx, TextRenderer tr, int x, int y, int w, int h, String label,
                                    int fill, int fg) {
-        roundedRect(ctx, x, y, w, h, h / 2, UiTheme.BORDER);
-        roundedRect(ctx, x + 1, y + 1, w - 2, h - 2, Math.max(0, h / 2 - 1), fill);
+        drawVanillaButton(ctx, x, y, w, h, fill);
         int tw = tr.getWidth(label);
-        ctx.drawText(tr, tr.trimToWidth(label, Math.max(0, w - 8)),
-                x + Math.max(4, (w - tw) / 2), y + (h - 8) / 2, fg, false);
+        String shown = tr.trimToWidth(label, Math.max(0, w - 8));
+        int textX = x + Math.max(4, (w - tw) / 2);
+        int textY = y + (h - 8) / 2;
+        ctx.drawText(tr, shown, textX, textY, fg, true);
     }
 
     public static void drawText(DrawContext ctx, TextRenderer tr, String text, int x, int y, int color) {

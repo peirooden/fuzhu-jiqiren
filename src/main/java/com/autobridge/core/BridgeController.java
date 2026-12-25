@@ -208,7 +208,7 @@ public class BridgeController implements com.autobridge.api.BridgingService {
         }
         if (client.currentScreen != null) {
             if (client.currentScreen instanceof OwnScreen) {
-                // 打开自己的界面（寻路面板 / Conflux 地图）：暂停搭路（保留状态），不强制结束
+                // 打开自己的界面（寻路面板 / AbridgeMap 地图）：暂停搭路（保留状态），不强制结束
                 releaseSneak(client);
                 return;
             }

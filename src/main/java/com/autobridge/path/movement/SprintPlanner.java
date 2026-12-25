@@ -3,6 +3,7 @@ package com.autobridge.path.movement;
 import java.util.List;
 
 import com.autobridge.config.PathingConfig;
+import com.autobridge.path.cost.CalculationContext;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
@@ -126,11 +127,32 @@ public final class SprintPlanner {
      * @param sink      是否希望下沉（水中目标更低且不缺氧）
      */
     public Decision decide(World world, ClientPlayerEntity player, List<BlockPos> path, int pathIndex,
-                           PathMove current, PathMove next, boolean inWater, boolean sink) {
+                           Movement current, Movement next, boolean inWater, boolean sink) {
+        return decide(world, player, path, pathIndex, current, next, inWater, sink, null);
+    }
+
+    /** 同上，使用执行上下文中的疾跑/水中疾跑开关（挖矿任务使用独立开关）。 */
+    public Decision decide(World world, ClientPlayerEntity player, List<BlockPos> path, int pathIndex,
+                           Movement current, Movement next, boolean inWater, boolean sink,
+                           CalculationContext context) {
         if (player == null || path == null || pathIndex < 0 || pathIndex >= path.size()) {
             return NO_NONE;
         }
-        if (!PathingConfig.allowSprint || !canSprint(player)) {
+        boolean allowSprint = context != null
+                ? context.options().allowSprint() : PathingConfig.allowSprint;
+        boolean allowSwimSprint = context != null
+                ? context.options().allowSwimSprint() : PathingConfig.allowSwimSprint;
+        boolean allowSwimming = context != null
+                ? context.options().allowSwimming() : PathingConfig.allowSwimming;
+        if (!canSprint(player)) {
+            return NO_DISABLED;
+        }
+        if (inWater) {
+            // 水中游泳疾跑使用独立开关，与陆地疾跑互不影响
+            if (!allowSwimming || !allowSwimSprint) {
+                return NO_DISABLED;
+            }
+        } else if (!allowSprint) {
             return NO_DISABLED;
         }
         // 攀爬 / 跑酷 / 游泳由各自分支负责疾跑控制，这里一律不插手
@@ -138,7 +160,7 @@ public final class SprintPlanner {
             return Decision.no("当前段由攀爬/跑酷分支控制");
         }
         BlockPos target = path.get(pathIndex);
-        BlockPos playerPos = MoveGeometry.pathPos(world, player);
+        BlockPos playerPos = MoveGeometry.pathPos(world, player, context);
         boolean nextHigher = target.getY() > playerPos.getY();
 
         // 1) 原逻辑：平层直行疾跑
@@ -163,7 +185,7 @@ public final class SprintPlanner {
 
         // 3) Baritone sprintableAscend：traverse -> ascend（同一平方向）
         if (pathIndex + 2 < path.size()
-                && sprintableAscend(world, path, pathIndex)) {
+                && sprintableAscend(world, path, pathIndex, context)) {
             return Decision.yes("traverse→ascend 衔接");
         }
 
@@ -177,7 +199,7 @@ public final class SprintPlanner {
             if (descendIntoAscend(path, pathIndex - 1)) {
                 return Decision.yes("ascend 段延续 descend 冲刺");
             }
-            if (pathIndex >= 2 && sprintableAscend(world, path, pathIndex - 1)) {
+            if (pathIndex >= 2 && sprintableAscend(world, path, pathIndex - 1, context)) {
                 return Decision.yes("ascend 段延续 traverse 冲刺");
             }
         }
@@ -191,6 +213,11 @@ public final class SprintPlanner {
      * 且 2x3 通道全净空、两个落点都有支撑、上下没有危险方块。
      */
     static boolean sprintableAscend(World world, List<BlockPos> path, int index) {
+        return sprintableAscend(world, path, index, null);
+    }
+
+    static boolean sprintableAscend(World world, List<BlockPos> path, int index,
+                                    CalculationContext context) {
         if (world == null || path == null || index < 1 || index + 2 >= path.size()) {
             return false;
         }
@@ -215,13 +242,15 @@ public final class SprintPlanner {
         if (nextNext.getX() - next.getX() != dx || nextNext.getZ() - next.getZ() != dz) {
             return false; // 再下一步仍沿同一方向（Baritone 的 nextnext 方向检查）
         }
-        if (!PathBlockRules.canWalkOn(world, cur.down()) || !PathBlockRules.canWalkOn(world, next.down())) {
+        if (!Movement.canWalkOn(world, cur.down(), context)
+                || !Movement.canWalkOn(world, next.down(), context)) {
             return false;
         }
-        // 上台阶不能是“需要先挖”的段（Baritone: next.toBreakCached 必须为空）
-        boolean allowDoors = PathingConfig.allowOpenDoors;
-        if (!PathBlockRules.canWalkThrough(world, next, allowDoors)
-                || !PathBlockRules.canWalkThrough(world, next.up(), allowDoors)) {
+        // 上台阶不能是“需要先挖”的段（Baritone: next.toBreakCached 必须为空），
+        // 且台阶落点脚/头/上方一格都要完全可穿过（搜索层 targetApexPass）——否则助跑跳会顶头/卡住。
+        if (!PathBlockRules.canFullyPassThrough(world, next)
+                || !PathBlockRules.canFullyPassThrough(world, next.up())
+                || !PathBlockRules.canFullyPassThrough(world, next.up(2))) {
             return false;
         }
         // 起点列 + 目标列（脚/头/上方一格）必须完全可穿过
@@ -233,10 +262,13 @@ public final class SprintPlanner {
                 }
             }
         }
-        if (PathBlockRules.isHazardous(world.getBlockState(src.up(3)))) {
+        // 起跳列和最前面一格的上方也不能是水/岩浆/仙人掌等“不该走进去”的危险方块
+        boolean allowMagma = Movement.allowWalkOnMagmaBlocks(context);
+        if (PathBlockRules.avoidWalkingInto(world.getBlockState(src.up(3)), allowMagma)
+                || PathBlockRules.avoidWalkingInto(world.getBlockState(next.up(2)), allowMagma)) {
             return false;
         }
-        return !PathBlockRules.isHazardous(world.getBlockState(next.up(2)));
+        return true;
     }
 
     /**

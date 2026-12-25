@@ -6,6 +6,7 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.ItemTags;
 
 import java.util.Locale;
 
@@ -26,7 +27,12 @@ public enum MineOre {
     EMERALD("emerald", "绿宝石", Items.EMERALD_ORE, Items.EMERALD),
     QUARTZ("quartz", "下界石英", Items.NETHER_QUARTZ_ORE, Items.QUARTZ),
     NETHER_GOLD("nether_gold", "下界金矿", Items.NETHER_GOLD_ORE, Items.GOLD_NUGGET),
-    ANCIENT_DEBRIS("ancient_debris", "远古残骸", Items.ANCIENT_DEBRIS, Items.ANCIENT_DEBRIS);
+    ANCIENT_DEBRIS("ancient_debris", "远古残骸", Items.ANCIENT_DEBRIS, Items.ANCIENT_DEBRIS),
+    COBBLESTONE("cobblestone", "圆石", Items.COBBLESTONE, Items.COBBLESTONE),
+    LOGS("logs", "原木", Items.OAK_LOG, Items.OAK_LOG),
+    SUGAR_CANE("sugar_cane", "甘蔗", Items.SUGAR_CANE, Items.SUGAR_CANE),
+    BAMBOO("bamboo", "竹子", Items.BAMBOO, Items.BAMBOO),
+    SAND("sand", "沙子", Items.SAND, Items.SAND);
 
     private final String id;
     private final String label;
@@ -52,6 +58,17 @@ public enum MineOre {
         return icon;
     }
 
+    /**
+     * 是否为资源类选项（圆石/原木/甘蔗/竹子/沙子）。这类目标不是传统矿石，
+     * 寻路时不强行要求走到与目标同列，而是走到可及范围内再直接破坏。
+     */
+    public boolean usesReachMining() {
+        return switch (this) {
+            case COBBLESTONE, LOGS, SUGAR_CANE, BAMBOO, SAND -> true;
+            default -> false;
+        };
+    }
+
     public boolean matches(BlockState state) {
         if (state == null || state.isAir()) {
             return false;
@@ -68,12 +85,23 @@ public enum MineOre {
             case QUARTZ -> state.isOf(Blocks.NETHER_QUARTZ_ORE);
             case NETHER_GOLD -> state.isOf(Blocks.NETHER_GOLD_ORE);
             case ANCIENT_DEBRIS -> state.isOf(Blocks.ANCIENT_DEBRIS);
+            case COBBLESTONE -> state.isOf(Blocks.COBBLESTONE) || state.isOf(Blocks.STONE);
+            case LOGS -> state.isIn(BlockTags.LOGS);
+            case SUGAR_CANE -> state.isOf(Blocks.SUGAR_CANE);
+            case BAMBOO -> state.isOf(Blocks.BAMBOO);
+            case SAND -> state.isOf(Blocks.SAND) || state.isOf(Blocks.RED_SAND);
         };
     }
 
     public boolean matchesDrop(ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             return false;
+        }
+        if (this == LOGS) {
+            return stack.isIn(ItemTags.LOGS) || stack.isOf(this.drop) || stack.isOf(this.icon);
+        }
+        if (this == SAND) {
+            return stack.isOf(Items.SAND) || stack.isOf(Items.RED_SAND);
         }
         return stack.isOf(this.drop) || stack.isOf(this.icon);
     }

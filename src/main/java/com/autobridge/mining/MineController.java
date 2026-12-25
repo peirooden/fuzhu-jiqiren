@@ -10,9 +10,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.autobridge.config.PathingConfig;
 import com.autobridge.core.BlockBreaker;
 import com.autobridge.core.InputArbiter;
-import com.autobridge.map.ConfluxMapIntegration;
+import com.autobridge.map.AbridgeMapIntegration;
 import com.autobridge.path.model.Goal;
 import com.autobridge.path.model.GoalBlock;
 import com.autobridge.path.model.GoalComposite;
@@ -20,9 +21,9 @@ import com.autobridge.path.model.GoalNear;
 import com.autobridge.path.model.GoalThreeBlocks;
 import com.autobridge.path.model.GoalTwoBlocks;
 import com.autobridge.path.world.WorldCacheService;
+import com.autobridge.util.Log;
 
 import net.minecraft.block.BlockState;
-import net.minecraft.block.FallingBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
@@ -30,6 +31,7 @@ import net.minecraft.entity.ItemEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Vec3d;
 
 /**
  * 区域挖掘会话控制器（主线程状态机，对齐 Baritone {@code MineProcess} 的核心逻辑）。
@@ -64,9 +66,14 @@ public final class MineController {
 
     /** 掉落物目标必须走到其所在格（半径 0.5 只接受同格坐标），否则会在相邻格提前判定到达而拾取不到。 */
     private static final double DROP_GOAL_RADIUS = 0.5D;
+    /**
+     * 资源类目标（圆石/原木/甘蔗/竹子/沙子）只需走到可及范围内即可直接破坏。
+     * 半径必须只包含“同层正交相邻（曼哈顿距离 1）”：这样执行器会走到目标旁边并清掉挡路的树叶/方块，
+     * 保证目标至少有一面直接可见可瞄准。之前 2.5 格会停在斜对角/隔着一层树叶的位置，
+     * 随后 25 tick 看不到目标就把原木跳过（表现为原地愣住并漏矿）。
+     */
+    private static final double REACH_MINING_GOAL_RADIUS = 1.0D;
     private static final int MAX_UNREACHABLE_TICKS = 25;
-    /** 同列竖挖只处理目标自身且在脚上方 1~2 格的矿石。 */
-    private static final int MAX_SHAFT_ABOVE = 2;
     private static final int SCAN_MAX_BLOCKS_PER_TICK = 2048;
     private static final long SCAN_BUDGET_NANOS = 1_000_000L;
 
@@ -82,21 +89,25 @@ public final class MineController {
     private boolean scanDroppedItems = true;
     private long dropLoiterDurationMs = 250L;
     private boolean allowOnlyExposedOres = false;
+    private int allowOnlyExposedOresDistance = 1;
     private boolean forceInternalMining = true;
+    private boolean internalMiningAirException = true;
+    private int minYLevelWhileMining = 0;
+    private int maxYLevelWhileMining = 2031;
 
     private MineScanner scanner;
     private boolean scannerDone;
+    private boolean oreListTrimmed;
     private int ticksSinceScannerDone;
 
     private final List<BlockPos> knownOreLocations = new ArrayList<>();
     private final List<BlockPos> knownDropLocations = new ArrayList<>();
-    /** 当前粘滞目标：选定后只在挖掉/拉黑/失效时更换（单目标就近）。 */
-    private BlockPos stickyTarget;
-    private boolean stickyTargetIsDrop;
     private final Set<Long> blacklisted = new HashSet<>();
     /** 本会话曾经发现过的矿点（用于 discovered 统计，列表裁剪后不重复计数）。 */
     private final Set<Long> discoveredEver = new HashSet<>();
     private final Map<BlockPos, Long> anticipatedDrops = new HashMap<>();
+    /** 上方有坠落柱、不能直接竖挖的矿点：coalesce 时改走侧向 GoalBlock（Baritone fallsOnShaft）。 */
+    private final Set<Long> fallsOnShaft = new HashSet<>();
 
     private final BlockBreaker breaker = new BlockBreaker();
     private boolean shaftMining;
@@ -128,9 +139,14 @@ public final class MineController {
         this.scanDroppedItems = MineConfig.mineScanDroppedItems;
         this.dropLoiterDurationMs = MineConfig.mineDropLoiterDurationMs;
         this.allowOnlyExposedOres = MineConfig.allowOnlyExposedOres;
+        this.allowOnlyExposedOresDistance = MineConfig.allowOnlyExposedOresDistance;
         this.forceInternalMining = MineConfig.forceInternalMining;
+        this.internalMiningAirException = MineConfig.internalMiningAirException;
+        this.minYLevelWhileMining = MineConfig.minYLevelWhileMining;
+        this.maxYLevelWhileMining = MineConfig.maxYLevelWhileMining;
         this.scanner = new MineScanner(area, filter, this.maxOreLocationsCount);
         this.scannerDone = false;
+        this.oreListTrimmed = false;
         this.state = State.ACTIVE;
         this.note = "扫描区域...";
     }
@@ -144,14 +160,14 @@ public final class MineController {
         this.world = null;
         this.scanner = null;
         this.scannerDone = false;
+        this.oreListTrimmed = false;
         this.ticksSinceScannerDone = 0;
         this.knownOreLocations.clear();
         this.knownDropLocations.clear();
-        this.stickyTarget = null;
-        this.stickyTargetIsDrop = false;
         this.blacklisted.clear();
         this.discoveredEver.clear();
         this.anticipatedDrops.clear();
+        this.fallsOnShaft.clear();
         this.shaftMining = false;
         this.shaftTarget = null;
         this.shaftUnreachableTicks = 0;
@@ -210,7 +226,11 @@ public final class MineController {
         ClientWorld world = client.world;
         this.world = world;
         this.tickCount++;
-        this.lastPlayerPos = player.getBlockPos();
+        BlockPos playerPosNow = player.getBlockPos();
+        this.lastPlayerPos = playerPosNow;
+        if (this.scanner != null) {
+            this.scanner.setOrigin(playerPosNow);
+        }
 
         // 1) 增量扫描 + 周期性重扫
         if (this.scanner != null) {
@@ -225,9 +245,12 @@ public final class MineController {
                 }
             } else {
                 this.ticksSinceScannerDone++;
-                if (this.ticksSinceScannerDone >= this.goalUpdateInterval && hasPendingWork()) {
+                boolean unloadedPending = this.scanner.hasSkippedUnloaded();
+                if (this.goalUpdateInterval > 0 && this.ticksSinceScannerDone >= this.goalUpdateInterval
+                        && (hasPendingWork() || this.oreListTrimmed || unloadedPending)) {
                     this.scanner.reset();
                     this.scannerDone = false;
+                    this.oreListTrimmed = false;
                     this.ticksSinceScannerDone = 0;
                 }
             }
@@ -257,8 +280,11 @@ public final class MineController {
             }
         }
 
-        // 6) 完成判定
-        if (this.state == State.ACTIVE && this.scannerDone && !hasPendingWork() && !this.shaftMining) {
+        // 6) 完成判定：扫描完成、没有待处理目标、且上一轮扫描没有因为 maxOreLocationsCount 截断
+        //    丢失的矿点（截断时需要再扫一轮把被裁掉的远处矿点找回来）。
+        if (this.state == State.ACTIVE && this.scannerDone && !hasPendingWork()
+                && !this.shaftMining && !this.oreListTrimmed
+                && (this.scanner == null || !this.scanner.hasSkippedUnloaded())) {
             this.state = State.DONE;
             this.note = this.failures > 0 ? "挖掘结束（失败 " + this.failures + " 次）" : "挖掘完成";
         }
@@ -269,6 +295,14 @@ public final class MineController {
                 || !this.anticipatedDrops.isEmpty();
     }
 
+    private boolean yInMiningRange(ClientWorld world, BlockPos pos) {
+        if (world == null || pos == null) {
+            return false;
+        }
+        int minY = world.getBottomY() + this.minYLevelWhileMining;
+        return pos.getY() >= minY && pos.getY() <= this.maxYLevelWhileMining;
+    }
+
     private void addKnownOre(ClientWorld world, BlockPos pos) {
         if (pos == null || this.area == null || !this.area.contains(pos)) {
             return;
@@ -276,7 +310,11 @@ public final class MineController {
         if (this.blacklisted.contains(pos.asLong()) || this.knownOreLocations.contains(pos)) {
             return;
         }
-        if (this.allowOnlyExposedOres && !MineRules.isNextToAir(world, pos)) {
+        if (!this.yInMiningRange(world, pos)) {
+            return;
+        }
+        if (this.allowOnlyExposedOres
+                && !MineRules.isNextToAir(world, pos, this.allowOnlyExposedOresDistance)) {
             return;
         }
         BlockPos immutable = pos.toImmutable();
@@ -286,6 +324,11 @@ public final class MineController {
         }
     }
 
+    /**
+     * 对齐 Baritone {@code MineProcess.prune}：去重、校验已加载区块代码、移除黑名单/越界/
+     * 不再可挖/不再暴露的矿点，按玩家距离排序并截断到 {@code maxOreLocationsCount}；
+     * 同时清理已被附近可挖矿点覆盖的掉落物目标。
+     */
     private void pruneKnownOres(ClientWorld world, BlockPos playerPos) {
         if (this.knownOreLocations.isEmpty()) {
             this.knownDropLocations.removeIf(p -> this.blacklisted.contains(p.asLong()));
@@ -294,7 +337,8 @@ public final class MineController {
         Iterator<BlockPos> it = this.knownOreLocations.iterator();
         while (it.hasNext()) {
             BlockPos p = it.next();
-            if (this.blacklisted.contains(p.asLong()) || (this.area != null && !this.area.contains(p))) {
+            if (this.blacklisted.contains(p.asLong()) || (this.area != null && !this.area.contains(p))
+                    || !this.yInMiningRange(world, p)) {
                 it.remove();
                 continue;
             }
@@ -305,148 +349,44 @@ public final class MineController {
             if (!this.filter.matches(world, p, state)) {
                 if (state.isAir()) {
                     this.mined++;
-                    if (this.collectDrops && this.dropLoiterDurationMs > 0L) {
+                    if (this.collectDrops && this.scanDroppedItems && this.dropLoiterDurationMs > 0L) {
                         this.anticipatedDrops.put(p.toImmutable(), System.currentTimeMillis() + this.dropLoiterDurationMs);
                     }
                 }
                 it.remove();
-            } else if (this.allowOnlyExposedOres && !MineRules.isNextToAir(world, p)) {
+            } else if (this.allowOnlyExposedOres
+                    && !MineRules.isNextToAir(world, p, this.allowOnlyExposedOresDistance)) {
                 it.remove();
             }
         }
-        this.knownDropLocations.removeIf(p -> this.blacklisted.contains(p.asLong()));
-        if (this.stickyTarget != null) {
-            boolean valid = this.stickyTargetIsDrop
-                    ? (this.knownDropLocations.contains(this.stickyTarget)
-                            || this.anticipatedDrops.containsKey(this.stickyTarget))
-                    : this.knownOreLocations.contains(this.stickyTarget);
-            if (!valid || this.blacklisted.contains(this.stickyTarget.asLong())) {
-                this.stickyTarget = null;
-                this.stickyTargetIsDrop = false;
+        // 掉落物与附近仍可挖的矿点重叠时优先挖矿（Baritone prune 的 dropped 去重语义）。
+        this.knownDropLocations.removeIf(drop -> {
+            if (this.blacklisted.contains(drop.asLong()) || !this.yInMiningRange(world, drop)) {
+                return true;
             }
+            for (BlockPos ore : this.knownOreLocations) {
+                if (ore.getSquaredDistance(drop) <= 9.0D
+                        && this.filter.matches(world, ore, world.getBlockState(ore))
+                        && MineRules.plausibleToBreak(world, ore)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        if (playerPos != null) {
+            this.knownDropLocations.sort(Comparator.comparingDouble(p -> p.getSquaredDistance(playerPos)));
         }
-        if (this.knownOreLocations.size() > this.maxOreLocationsCount && playerPos != null) {
+        while (this.knownDropLocations.size() > this.maxOreLocationsCount) {
+            this.knownDropLocations.remove(this.knownDropLocations.size() - 1);
+        }
+        if (playerPos != null) {
             this.knownOreLocations.sort(Comparator.comparingDouble(p -> p.getSquaredDistance(playerPos)));
-            if (this.stickyTarget != null && !this.stickyTargetIsDrop
-                    && this.knownOreLocations.contains(this.stickyTarget)) {
-                List<BlockPos> kept = new ArrayList<>(this.maxOreLocationsCount);
-                kept.add(this.stickyTarget);
-                for (BlockPos p : this.knownOreLocations) {
-                    if (kept.size() >= this.maxOreLocationsCount) {
-                        break;
-                    }
-                    if (!p.equals(this.stickyTarget)) {
-                        kept.add(p);
-                    }
-                }
-                this.knownOreLocations.clear();
-                this.knownOreLocations.addAll(kept);
-            } else {
-                while (this.knownOreLocations.size() > this.maxOreLocationsCount) {
-                    this.knownOreLocations.remove(this.knownOreLocations.size() - 1);
-                }
-            }
         }
-    }
-
-    /**
-     * 单目标就近 + 粘滞：已选目标仍有效就保持不变；否则掉落物优先选最近物品实体，
-     * 矿石按「XZ 容差带内优先更高 Y、同高度再比 XZ 距离」选取（容差见 {@link MineConfig#targetToleranceXZ}）。
-     */
-    private void ensureStickyTarget(BlockPos playerPos) {
-        if (this.stickyTarget != null) {
-            boolean valid = this.stickyTargetIsDrop
-                    ? (this.knownDropLocations.contains(this.stickyTarget)
-                            || this.anticipatedDrops.containsKey(this.stickyTarget))
-                    : this.knownOreLocations.contains(this.stickyTarget);
-            if (valid && !this.blacklisted.contains(this.stickyTarget.asLong())) {
-                return;
-            }
-            this.stickyTarget = null;
-            this.stickyTargetIsDrop = false;
+        if (this.knownOreLocations.size() > this.maxOreLocationsCount) {
+            this.oreListTrimmed = true;
         }
-        // 掉落物优先：走到物品所在格即可拾取，避免被远处矿石带走而丢下掉落物
-        BlockPos bestDrop = null;
-        double bestDropDist = Double.MAX_VALUE;
-        for (BlockPos p : this.knownDropLocations) {
-            if (this.blacklisted.contains(p.asLong())) {
-                continue;
-            }
-            double d = playerPos == null ? 0.0D : p.getSquaredDistance(playerPos);
-            if (bestDrop == null || d < bestDropDist) {
-                bestDropDist = d;
-                bestDrop = p;
-            }
-        }
-        for (BlockPos p : this.anticipatedDrops.keySet()) {
-            if (this.blacklisted.contains(p.asLong()) || this.knownDropLocations.contains(p)) {
-                continue;
-            }
-            double d = playerPos == null ? 0.0D : p.getSquaredDistance(playerPos);
-            if (bestDrop == null || d < bestDropDist) {
-                bestDropDist = d;
-                bestDrop = p;
-            }
-        }
-        if (bestDrop != null) {
-            this.stickyTarget = bestDrop.toImmutable();
-            this.stickyTargetIsDrop = true;
-            return;
-        }
-        // 矿石：先找最近的水平距离，容差带内取 Y 最高的，同高度再比水平距离/垂直距离
-        BlockPos best = null;
-        double bestScoreXZ = Double.MAX_VALUE;
-        int bestY = Integer.MIN_VALUE;
-        double bestDist3 = Double.MAX_VALUE;
-        double minXZ = Double.MAX_VALUE;
-        for (BlockPos p : this.knownOreLocations) {
-            if (this.blacklisted.contains(p.asLong())) {
-                continue;
-            }
-            if (playerPos == null) {
-                minXZ = 0.0D;
-                break;
-            }
-            double dx = p.getX() - playerPos.getX();
-            double dz = p.getZ() - playerPos.getZ();
-            double d = Math.hypot(dx, dz);
-            if (d < minXZ) {
-                minXZ = d;
-            }
-        }
-        if (!Double.isFinite(minXZ)) {
-            minXZ = 0.0D;
-        }
-        double limitXZ = minXZ + Math.max(0, MineConfig.targetToleranceXZ);
-        for (BlockPos p : this.knownOreLocations) {
-            if (this.blacklisted.contains(p.asLong())) {
-                continue;
-            }
-            double xz;
-            double dist3;
-            if (playerPos == null) {
-                xz = 0.0D;
-                dist3 = 0.0D;
-            } else {
-                xz = Math.hypot(p.getX() - playerPos.getX(), p.getZ() - playerPos.getZ());
-                dist3 = p.getSquaredDistance(playerPos);
-            }
-            if (xz > limitXZ + 1.0E-6D) {
-                continue;
-            }
-            if (best == null
-                    || p.getY() > bestY
-                    || (p.getY() == bestY && xz < bestScoreXZ - 1.0E-6D)
-                    || (p.getY() == bestY && Math.abs(xz - bestScoreXZ) <= 1.0E-6D && dist3 < bestDist3)) {
-                best = p;
-                bestY = p.getY();
-                bestScoreXZ = xz;
-                bestDist3 = dist3;
-            }
-        }
-        if (best != null) {
-            this.stickyTarget = best.toImmutable();
-            this.stickyTargetIsDrop = false;
+        while (this.knownOreLocations.size() > this.maxOreLocationsCount) {
+            this.knownOreLocations.remove(this.knownOreLocations.size() - 1);
         }
     }
 
@@ -530,33 +470,58 @@ public final class MineController {
                 }
             }
             case TIMEOUT -> markTargetFailed(target, "挖掘超时，跳过");
+            case CANNOT_BREAK -> markTargetFailed(target, "当前游戏模式无法破坏该方块");
             case NO_WORLD -> {
             }
         }
     }
 
     private BlockPos findShaftTarget(ClientWorld world, ClientPlayerEntity player) {
-        // 只对当前粘滞矿石执行同列竖挖，且仅限正上方 1~2 格（对应 GoalThreeBlocks 目标带），
-        // 避免路过其他矿石列时被意外暂停移动。
-        if (this.stickyTarget == null || this.stickyTargetIsDrop) {
-            return null;
-        }
-        BlockPos p = this.stickyTarget;
-        if (this.blacklisted.contains(p.asLong())) {
+        if (world == null || player == null) {
             return null;
         }
         BlockPos feet = player.getBlockPos();
-        if (p.getX() != feet.getX() || p.getZ() != feet.getZ()) {
-            return null;
+        Vec3d eye = player.getEyePos();
+        double reach = Math.max(2.5D, player.getBlockInteractionRange() - 0.6D);
+        double reachSq = reach * reach;
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (BlockPos p : this.knownOreLocations) {
+            if (this.blacklisted.contains(p.asLong()) || !world.isInBuildLimit(p)) {
+                continue;
+            }
+            BlockState state = world.getBlockState(p);
+            if (state.isAir()) {
+                continue;
+            }
+            if (!MineRules.safeToMineFromBelow(world, p, feet)) {
+                this.fallsOnShaft.add(p.asLong());
+                continue;
+            }
+            Vec3d center = new Vec3d(p.getX() + 0.5D, p.getY() + 0.5D, p.getZ() + 0.5D);
+            double eyeDistSq = eye.squaredDistanceTo(center);
+            if (eyeDistSq > reachSq) {
+                continue;
+            }
+            if (this.filter != null && this.filter.isReachResource(state)) {
+                // 资源类目标不要求同列竖挖：走到交互距离内后由 BlockBreaker 直接破坏
+                if (best == null || eyeDistSq < bestDist) {
+                    best = p;
+                    bestDist = eyeDistSq;
+                }
+                continue;
+            }
+            // Baritone 竖挖快捷：同列、脚位及以上、安全的矿石直接抬头挖掉（不要求先走到矿点）
+            if (p.getX() != feet.getX() || p.getZ() != feet.getZ() || p.getY() < feet.getY()) {
+                continue;
+            }
+            double shaftDist = p.getSquaredDistance(feet.up());
+            if (best == null || shaftDist < bestDist) {
+                best = p;
+                bestDist = shaftDist;
+            }
         }
-        int dy = p.getY() - feet.getY();
-        if (dy < 0 || dy > MAX_SHAFT_ABOVE) {
-            return null;
-        }
-        if (world.getBlockState(p).isAir()) {
-            return null;
-        }
-        return p;
+        return best;
     }
 
     private void markTargetFailed(BlockPos pos, String reason) {
@@ -567,12 +532,12 @@ public final class MineController {
         this.knownOreLocations.remove(pos);
         this.knownDropLocations.remove(pos);
         this.anticipatedDrops.remove(pos);
-        if (pos.equals(this.stickyTarget)) {
-            this.stickyTarget = null;
-            this.stickyTargetIsDrop = false;
-        }
         this.failures++;
         this.note = reason;
+        if (PathingConfig.debugPathPlan) {
+            Log.LOGGER.info("[Mining] target failed pos={} reason={} knownOres={}",
+                    shortPos(pos), reason, this.knownOreLocations.size());
+        }
         this.breaker.reset();
         this.shaftMining = false;
         this.shaftTarget = null;
@@ -593,13 +558,47 @@ public final class MineController {
             this.note = this.failures > 0 ? "挖掘结束（失败 " + this.failures + " 次）" : "挖掘完成";
             return null;
         }
-        ensureStickyTarget(playerPos);
-        if (this.stickyTarget != null) {
-            if (this.stickyTargetIsDrop) {
-                return new GoalNear(this.stickyTarget.getX(), this.stickyTarget.getY(), this.stickyTarget.getZ(),
-                        DROP_GOAL_RADIUS);
+        // 对齐 Baritone MineProcess.updateGoal：把所有已知矿点/掉落物各自 coalesce 成目标，
+        // 统一放进 GoalComposite，由 A* 根据真实路径代价选择最近/最易到达的目标，而不是
+        // 先按欧氏距离硬选一个“粘滞目标”。
+        List<TargetGoal> targets = new ArrayList<>();
+        for (BlockPos drop : this.knownDropLocations) {
+            if (this.blacklisted.contains(drop.asLong())) {
+                continue;
             }
-            return coalesce(this.stickyTarget, this.world);
+            targets.add(new TargetGoal(drop, new GoalNear(drop.getX(), drop.getY(), drop.getZ(),
+                    DROP_GOAL_RADIUS)));
+        }
+        if (this.scanDroppedItems && this.collectDrops) {
+            for (BlockPos drop : this.anticipatedDrops.keySet()) {
+                if (this.blacklisted.contains(drop.asLong()) || this.knownDropLocations.contains(drop)) {
+                    continue;
+                }
+                targets.add(new TargetGoal(drop, new GoalNear(drop.getX(), drop.getY(), drop.getZ(),
+                        DROP_GOAL_RADIUS)));
+            }
+        }
+        for (BlockPos ore : this.knownOreLocations) {
+            if (this.blacklisted.contains(ore.asLong())) {
+                continue;
+            }
+            BlockState targetState = stateAt(this.world, ore);
+            if (this.filter != null && this.filter.isReachResource(targetState)) {
+                targets.add(new TargetGoal(ore, new GoalNear(ore.getX(), ore.getY(), ore.getZ(),
+                        REACH_MINING_GOAL_RADIUS)));
+            } else {
+                targets.add(new TargetGoal(ore, coalesce(ore, this.world)));
+            }
+        }
+        if (!targets.isEmpty()) {
+            if (playerPos != null) {
+                targets.sort(Comparator.comparingDouble(t -> t.pos().getSquaredDistance(playerPos)));
+            }
+            Goal[] goals = new Goal[targets.size()];
+            for (int i = 0; i < targets.size(); i++) {
+                goals[i] = targets.get(i).goal();
+            }
+            return new GoalComposite(goals);
         }
         if (this.scannerDone) {
             this.state = State.DONE;
@@ -612,9 +611,16 @@ public final class MineController {
         return null;
     }
 
+    private record TargetGoal(BlockPos pos, Goal goal) {
+    }
+
     /** Baritone {@code MineProcess.coalesce}：把矿点合并为竖向目标列。 */
     private Goal coalesce(BlockPos loc, ClientWorld world) {
-        boolean assumeVerticalShaftMine = !(stateAt(world, loc.up()).getBlock() instanceof FallingBlock);
+        if (this.fallsOnShaft.contains(loc.asLong())) {
+            // 处在它下面会吃到上方坠落柱：改从侧面进入矿点，路径会为上方沙/砂砾计费
+            return new GoalBlock(loc.getX(), loc.getY(), loc.getZ());
+        }
+        boolean assumeVerticalShaftMine = !MineRules.isFalling(stateAt(world, loc.up()));
         if (!this.forceInternalMining) {
             return assumeVerticalShaftMine ? new GoalThreeBlocks(loc) : new GoalTwoBlocks(loc);
         }
@@ -637,14 +643,15 @@ public final class MineController {
     }
 
     private boolean internalMiningGoal(BlockPos pos, ClientWorld world) {
-        if (this.knownOreLocations.contains(pos) || this.knownDropLocations.contains(pos)) {
+        if (this.knownOreLocations.contains(pos) || this.knownDropLocations.contains(pos)
+                || this.anticipatedDrops.containsKey(pos)) {
             return true;
         }
         BlockState state = stateAt(world, pos);
         if (state.isAir()) {
-            return true; // Baritone internalMiningAirException（默认开启）
+            return this.internalMiningAirException; // Baritone internalMiningAirException（默认开启）
         }
-        return this.filter.matches(world, pos, state) && MineRules.plausibleToBreak(world, pos);
+        return this.filter.matches(world, pos, state);
     }
 
     private static BlockState stateAt(ClientWorld world, BlockPos pos) {
@@ -667,22 +674,13 @@ public final class MineController {
             this.note = "无法到达目标，结束挖掘";
             return;
         }
-        if (this.stickyTarget != null && !this.blacklisted.contains(this.stickyTarget.asLong())) {
-            BlockPos sticky = this.stickyTarget;
-            this.blacklisted.add(sticky.asLong());
-            this.knownOreLocations.remove(sticky);
-            this.knownDropLocations.remove(sticky);
-            this.anticipatedDrops.remove(sticky);
-            this.stickyTarget = null;
-            this.stickyTargetIsDrop = false;
-            this.failures++;
-            this.note = "无法到达，跳过目标";
-            return;
-        }
         BlockPos closest = null;
         double bestDist = Double.MAX_VALUE;
         if (playerPos != null) {
             for (BlockPos p : this.knownOreLocations) {
+                if (this.blacklisted.contains(p.asLong())) {
+                    continue;
+                }
                 double d = p.getSquaredDistance(playerPos);
                 if (d < bestDist) {
                     bestDist = d;
@@ -690,6 +688,19 @@ public final class MineController {
                 }
             }
             for (BlockPos p : this.knownDropLocations) {
+                if (this.blacklisted.contains(p.asLong())) {
+                    continue;
+                }
+                double d = p.getSquaredDistance(playerPos);
+                if (d < bestDist) {
+                    bestDist = d;
+                    closest = p;
+                }
+            }
+            for (BlockPos p : this.anticipatedDrops.keySet()) {
+                if (this.blacklisted.contains(p.asLong())) {
+                    continue;
+                }
                 double d = p.getSquaredDistance(playerPos);
                 if (d < bestDist) {
                     bestDist = d;
@@ -701,6 +712,7 @@ public final class MineController {
             this.blacklisted.add(closest.asLong());
             this.knownOreLocations.remove(closest);
             this.knownDropLocations.remove(closest);
+            this.anticipatedDrops.remove(closest);
             this.failures++;
             this.note = "无法到达，跳过目标";
         } else if (this.scannerDone) {
@@ -728,7 +740,7 @@ public final class MineController {
             return;
         }
         try {
-            ConfluxMapIntegration.markBlockChanged(world, pos);
+            AbridgeMapIntegration.markBlockChanged(world, pos);
         } catch (RuntimeException ignored) {
         }
         try {
@@ -762,9 +774,6 @@ public final class MineController {
         if (this.shaftTarget != null) {
             return this.shaftTarget;
         }
-        if (this.stickyTarget != null && !this.stickyTargetIsDrop) {
-            return this.stickyTarget;
-        }
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
         BlockPos ref = this.lastPlayerPos;
@@ -782,16 +791,33 @@ public final class MineController {
     }
 
     private BlockPos currentTargetDrop() {
-        if (this.stickyTarget != null && this.stickyTargetIsDrop) {
-            return this.stickyTarget;
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        BlockPos ref = this.lastPlayerPos;
+        for (BlockPos p : this.knownDropLocations) {
+            if (ref == null) {
+                return p;
+            }
+            double d = p.getSquaredDistance(ref);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
         }
-        if (!this.knownDropLocations.isEmpty()) {
-            return this.knownDropLocations.get(0);
+        if (best != null) {
+            return best;
         }
         for (BlockPos p : this.anticipatedDrops.keySet()) {
-            return p;
+            if (ref == null) {
+                return p;
+            }
+            double d = p.getSquaredDistance(ref);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
         }
-        return null;
+        return best;
     }
 
     /** 当前扫描到的候选目标（只读，供世界渲染/调试展示）。 */

@@ -2,6 +2,9 @@ package com.autobridge.path.movement;
 
 import java.util.List;
 
+import com.autobridge.config.PathingConfig;
+import com.autobridge.path.cost.CalculationContext;
+
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
@@ -85,17 +88,37 @@ public final class FallOverride {
      */
     public static Suggestion analyze(World world, List<BlockPos> path, int pathIndex,
                                       BlockPos src, BlockPos dest, ClientPlayerEntity player) {
+        return analyze(world, path, pathIndex, src, dest, player, MAX_FALL_DROP);
+    }
+
+    /** 使用任务冻结的 {@code maxFallHeight} 限制下落衔接高度（Builder 可独立配置）。 */
+    public static Suggestion analyze(World world, List<BlockPos> path, int pathIndex,
+                                      BlockPos src, BlockPos dest, ClientPlayerEntity player,
+                                      int maxFallHeight) {
+        return analyze(world, path, pathIndex, src, dest, player, maxFallHeight, null);
+    }
+
+    /** 同上，并优先使用任务冻结的岩浆块行走选项。 */
+    public static Suggestion analyze(World world, List<BlockPos> path, int pathIndex,
+                                      BlockPos src, BlockPos dest, ClientPlayerEntity player,
+                                      int maxFallHeight, CalculationContext context) {
         if (!ENABLED || world == null || player == null || path == null || src == null || dest == null) {
             return null;
         }
+        boolean allowMagma = context != null
+                ? context.allowWalkOnMagmaBlocks() : PathingConfig.allowWalkOnMagmaBlocks;
         if (pathIndex < 1 || pathIndex >= path.size()) {
             return null;
+        }
+        if (!path.get(pathIndex).equals(dest)) {
+            return null; // pathIndex 必须正好指向下落落点，否则链起点不可信
         }
         if (!MoveGeometry.isFallStep(src, dest)) {
             return null;
         }
+        int maxDrop = maxFallHeight > 0 ? maxFallHeight : MAX_FALL_DROP;
         int drop = src.getY() - dest.getY();
-        if (drop > MAX_FALL_DROP) {
+        if (drop > maxDrop) {
             return null;
         }
         if (MoveGeometry.isSwimTarget(world, dest)) {
@@ -115,15 +138,18 @@ public final class FallOverride {
             return null;
         }
 
-        int last = Math.min(path.size() - 2, pathIndex + MAX_CHAIN_TRAVERSE);
+        // 落点下标为 pathIndex，后续连锁的 traverse 节点是 path[pathIndex+1 .. pathIndex+MAX_CHAIN_TRAVERSE]。
+        // 旧实现从 pathIndex+1 开始且拿 path.get(i+1) 当目标，第一步就要求 path[pathIndex+1].equals(dest)，
+        // 恒不成立导致链永远检测不到；这里按“每一步 from=path[i-1]、to=path[i]”正确遍历。
+        int last = Math.min(path.size() - 1, pathIndex + MAX_CHAIN_TRAVERSE);
         BlockPos landing = dest;
         int chained = 0;
         for (int i = pathIndex + 1; i <= last; i++) {
             BlockPos from = landing;
-            BlockPos to = path.get(i + 1);
-            if (!path.get(i).equals(landing)) {
+            if (!path.get(i - 1).equals(landing)) {
                 break; // 链必须连续
             }
+            BlockPos to = path.get(i);
             if (to.getY() != from.getY()) {
                 break; // 只吃平层直走（Baritone 只吃 MovementTraverse）
             }
@@ -140,7 +166,7 @@ public final class FallOverride {
             if (!passable) {
                 break;
             }
-            if (!PathBlockRules.canWalkOn(world, to.down())) {
+            if (!PathBlockRules.canWalkOn(world, to.down(), allowMagma)) {
                 break;
             }
             landing = to;

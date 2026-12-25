@@ -62,7 +62,7 @@ import net.minecraft.util.math.BlockPos;
  * PathSnapshotWorldView snapshot = PathSnapshotWorldView.capture(
  *         client.world, client.player, px, py, pz, 3, true);
  * PathSearch search = new PathSearch(snapshot, start, new GoalXZ(tx, tz),
- *         5000, 3, true, false, false);   // 只走不挖：allowPlace/allowBreak 都是 false
+ *         PurePathSearch.Options.defaults(), null, (BlockPos) null, false, 500L, 2000L);
  * asyncSearch.submit(search, 2_000_000L); // 2ms 一片，立刻返回
  *
  * // ---- 主线程每 tick 轮询（不要阻塞）----

@@ -477,25 +477,25 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "open_panel",
         "description": (
-            "打开 AutoBridge 控制台面板。page 0=寻路，1=实体追踪，2=自由相机，3=功能模块，4=设置；"
-            "page=5 打开 Conflux 全屏地图（不再创建面板内旧地图页）。"
+            "打开 AutoBridge 控制台面板。page 0=寻路，1=实体追踪，2=自由相机，3=功能模块，4=设置，6=区域挖掘，7=自动补给，8=建筑施工；"
+            "page=5 打开 AbridgeMap 全屏地图（不再创建面板内旧地图页）。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "page": {
                     "type": "integer",
-                    "description": "要打开的页面索引：0=寻路、1=实体追踪、2=自由相机、3=功能模块、4=设置、5=Conflux 全屏地图。默认 0。",
+                    "description": "要打开的页面索引：0=寻路、1=实体追踪、2=自由相机、3=功能模块、4=设置、5=AbridgeMap 全屏地图、6=区域挖掘、7=自动补给、8=建筑施工。默认 0。",
                     "default": 0,
                     "minimum": 0,
-                    "maximum": 5,
+                    "maximum": 8,
                 },
             },
         },
     },
     {
         "name": "close_panel",
-        "description": "关闭当前打开的任何界面（面板、Conflux 地图等），回到游戏画面。",
+        "description": "关闭当前打开的任何界面（面板、AbridgeMap 地图等），回到游戏画面。",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -515,7 +515,7 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ui_click",
         "description": (
             "在当前打开的界面里执行一次鼠标点击（按下后立即释放）。nx/ny 为界面相对坐标（0~1），"
-            "button=0 左键、1 右键。Conflux 右键菜单在 mouseReleased 时打开，本工具已同时调用 clicked 与 released。"
+            "button=0 左键、1 右键。AbridgeMap 右键菜单在 mouseReleased 时打开，本工具已同时调用 clicked 与 released。"
         ),
         "inputSchema": {
             "type": "object",
@@ -548,7 +548,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ui_drag",
-        "description": "在当前打开的界面里按住左键从 (nx1,ny1) 拖拽到 (nx2,ny2)（相对坐标 0~1），用于拖动 Conflux 地图或滑块。",
+        "description": "在当前打开的界面里按住左键从 (nx1,ny1) 拖拽到 (nx2,ny2)（相对坐标 0~1），用于拖动 AbridgeMap 地图或滑块。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -568,9 +568,61 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "list_blueprints",
+        "description": (
+            "读取投影模组（Litematica）当前已加载的全部投影放置（placement），返回可用性、当前选中投影，"
+            "以及每个投影的序号/名称/原点/子区域数/是否启用与显示。配合 start_build 使用。"
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "start_build",
+        "description": (
+            "开始建筑施工：读取投影模组中已加载的蓝图，按投影逐格放置/拆除方块，自动寻路到可达站位，"
+            "缺料时自动去已标记的补给箱取料并通过现有合成链路补齐材料，已存在的方块会自动跳过（支持断点续建）。"
+            "可用 index/name/id 选择投影（省略则使用当前选中投影），也可用 auto_supply/allow_break/ignore_state 临时覆盖施工选项。"
+            "启动后用 build_status 查看进度，stop_build 停止。需要已安装 Litematica + MaLiLib。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "description": "要建造的投影序号（来自 list_blueprints，从 0 开始）。"},
+                "name": {"type": "string", "description": "按投影名称选择（可包含匹配）。"},
+                "id": {"type": "string", "description": "按投影放置 UUID 选择。"},
+                "auto_supply": {"type": "boolean", "description": "缺料时是否自动去标记补给箱取料/合成。"},
+                "allow_break": {"type": "boolean", "description": "是否允许拆除挡路的错误方块。"},
+                "ignore_state": {"type": "boolean", "description": "是否只按方块类型判断完成、忽略朝向等方块状态。"},
+                "auto_mine": {"type": "boolean", "description": "缺料时是否自动启动当前挖矿配置补料（最多一轮，用矿种过滤）。"},
+            },
+        },
+    },
+    {
+        "name": "stop_build",
+        "description": "停止当前建筑施工任务（保留世界状态，下次重新开始会自动跳过已完成方块）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pause_build",
+        "description": "暂停当前建筑施工任务（保留目标/账本/脚手架，不结束任务），返回 build_status。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "resume_build",
+        "description": "恢复已暂停的建筑施工任务（清暂停/缺料快照/GivenUp 冷却后重新评估），返回 build_status。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "build_status",
+        "description": (
+            "查询建筑施工状态：是否正在施工、当前阶段/目标、已处理/总数、已放置/拆除/跳过/已存在数量、"
+            "当前投影名称、材料需求与背包缺口、自动补给状态等。"
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "minimap_action",
         "description": (
-            "触发 Conflux 地图 / AutoBridge 地图叠加操作并返回按钮号与最新 minimap 统计。"
+            "触发 AbridgeMap 地图 / AutoBridge 地图叠加操作并返回按钮号与最新 minimap 统计。"
             "button：0=地图回中玩家；1=切换地形/群系显示模式；2=切换区块网格；3=缩放步进；4=切换实体雷达；"
             "5=切换路径叠加；6=切换性能统计叠加。默认 0。"
         ),

@@ -8,14 +8,17 @@ import net.minecraft.block.BambooBlock;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.CactusBlock;
 import net.minecraft.block.CarpetBlock;
 import net.minecraft.block.DoorBlock;
 import net.minecraft.block.FallingBlock;
+import net.minecraft.block.FenceBlock;
 import net.minecraft.block.FenceGateBlock;
 import net.minecraft.block.InfestedBlock;
 import net.minecraft.block.LadderBlock;
 import net.minecraft.block.FluidBlock;
 import net.minecraft.block.PistonExtensionBlock;
+import net.minecraft.block.PaneBlock;
 import net.minecraft.block.PlantBlock;
 import net.minecraft.block.PointedDripstoneBlock;
 import net.minecraft.block.ScaffoldingBlock;
@@ -23,15 +26,25 @@ import net.minecraft.block.ShulkerBoxBlock;
 import net.minecraft.block.SlabBlock;
 import net.minecraft.block.SnowBlock;
 import net.minecraft.block.StainedGlassBlock;
+import net.minecraft.block.StairsBlock;
 import net.minecraft.block.TrapdoorBlock;
 import net.minecraft.block.VineBlock;
+import net.minecraft.block.WallBlock;
+import net.minecraft.block.enums.BlockHalf;
+import net.minecraft.block.enums.DoorHinge;
 import net.minecraft.block.enums.SlabType;
+import net.minecraft.block.enums.StairShape;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.fluid.FlowableFluid;
 import net.minecraft.fluid.FluidState;
+import net.minecraft.item.AliasedBlockItem;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.TallBlockItem;
+import net.minecraft.item.VerticallyAttachableBlockItem;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.state.property.Properties;
@@ -58,9 +71,10 @@ import net.minecraft.world.border.WorldBorder;
  * 低矮可踩方块、可攀爬方块、危险与“不可进入”方块、坠落方块、液体邻格等），
  * 但这里的代码是按本模组自己的执行层（游泳 / 开门 / 攀爬 / 逐格瞬挖）重写的独立实现，
  * 不是 Baritone 源码的复制。Baritone 中依赖其设置项（{@code allowVines}、
- * {@code assumeWalkOnWater}、{@code allowWalkOnMagmaBlocks}、{@code allowWalkOnLava}、
- * {@code allowWalkOnBottomSlab}、{@code blocksToAvoid}、{@code blocksToDisallowBreaking} 等）
- * 的分支，在本模组统一取“最保守”的取值，且保留本模组额外的安全规则（见各方法说明）。
+ * {@code assumeWalkOnWater}、{@code allowWalkOnLava}、{@code allowWalkOnBottomSlab}、
+ * {@code blocksToAvoid}、{@code blocksToDisallowBreaking} 等）的分支，在本模组统一取“最保守”的取值，
+ * 且保留本模组额外的安全规则（见各方法说明）。岩浆块可站立由带 {@code allowWalkOnMagmaBlocks}
+ * 参数的显式重载提供，默认语义仍然把岩浆块当作危险方块。
  *
  * <p>语义约定：
  * <ul>
@@ -138,7 +152,7 @@ public final class PathBlockRules {
 
     /**
      * 该格方块是否是岩浆块（默认被 {@link #isHazardous(BlockState)} 视为危险、不可站立；
-     * 打开 {@code allowWalkOnMagmaBlocks} 时可由执行层/寻路层作为可站立支撑处理）。
+     * 结构视图只回报该位，是否允许踩岩浆块由搜索/执行层根据冻结选项决定）。
      */
     public static boolean isMagmaBlock(BlockState state) {
         return state.isOf(Blocks.MAGMA_BLOCK);
@@ -149,6 +163,88 @@ public final class PathBlockRules {
      */
     public static boolean isMagmaBlock(World world, BlockPos pos) {
         return isMagmaBlock(world.getBlockState(pos));
+    }
+
+    // ------------------------------------------------------------------
+    // 可直接走上（无需跳跃）的楼梯
+    // ------------------------------------------------------------------
+
+    /** {@link #stairWalkUpCode(BlockState)}：不是可直走楼梯。 */
+    public static final int STAIR_WALK_UP_NONE = 0;
+    /** 可直走楼梯，朝 +X（东）。 */
+    public static final int STAIR_WALK_UP_POS_X = 1;
+    /** 可直走楼梯，朝 -X（西）。 */
+    public static final int STAIR_WALK_UP_NEG_X = 2;
+    /** 可直走楼梯，朝 +Z（南）。 */
+    public static final int STAIR_WALK_UP_POS_Z = 3;
+    /** 可直走楼梯，朝 -Z（北）。 */
+    public static final int STAIR_WALK_UP_NEG_Z = 4;
+
+    /**
+     * 该方块状态是否为“可以直接走上去”的楼梯，并返回其朝向编码（0 = 不是，1..4 = 四个水平方向）。
+     *
+     * <p>判定与 Baritone 的 {@code StairSteps.walkUp} 完全一致：底部半格（{@code HALF == BOTTOM}）、
+     * 直楼梯（{@code SHAPE == STRAIGHT}），且 {@code FACING} 为水平方向。朝向编码对应玩家
+     * 走上楼梯时的水平移动方向（即楼梯的 {@code FACING}）：1 = +X、2 = -X、3 = +Z、4 = -Z。
+     */
+    public static int stairWalkUpCode(BlockState state) {
+        if (state == null) {
+            return STAIR_WALK_UP_NONE;
+        }
+        if (!(state.getBlock() instanceof StairsBlock)) {
+            return STAIR_WALK_UP_NONE;
+        }
+        if (state.get(StairsBlock.HALF) != BlockHalf.BOTTOM) {
+            return STAIR_WALK_UP_NONE;
+        }
+        if (state.get(StairsBlock.SHAPE) != StairShape.STRAIGHT) {
+            return STAIR_WALK_UP_NONE;
+        }
+        Direction facing = state.get(StairsBlock.FACING);
+        if (facing == null || !facing.getAxis().isHorizontal()) {
+            return STAIR_WALK_UP_NONE;
+        }
+        int dx = facing.getOffsetX();
+        int dz = facing.getOffsetZ();
+        if (dx == 1 && dz == 0) {
+            return STAIR_WALK_UP_POS_X;
+        }
+        if (dx == -1 && dz == 0) {
+            return STAIR_WALK_UP_NEG_X;
+        }
+        if (dx == 0 && dz == 1) {
+            return STAIR_WALK_UP_POS_Z;
+        }
+        if (dx == 0 && dz == -1) {
+            return STAIR_WALK_UP_NEG_Z;
+        }
+        return STAIR_WALK_UP_NONE;
+    }
+
+    /**
+     * 朝向编码 {@code code} 是否与水平步进 {@code (stepX, stepZ)} 匹配。
+     * 非基数单步（{@code (0,0)}、斜向或绝对值大于 1）一律返回 {@code false}。
+     */
+    public static boolean stairWalkUpCodeMatches(int code, int stepX, int stepZ) {
+        switch (code) {
+            case STAIR_WALK_UP_POS_X:
+                return stepX == 1 && stepZ == 0;
+            case STAIR_WALK_UP_NEG_X:
+                return stepX == -1 && stepZ == 0;
+            case STAIR_WALK_UP_POS_Z:
+                return stepX == 0 && stepZ == 1;
+            case STAIR_WALK_UP_NEG_Z:
+                return stepX == 0 && stepZ == -1;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 方块状态是否为可从 {@code (stepX, stepZ)} 方向直接走上去的底部直楼梯。
+     */
+    public static boolean isStairWalkUp(BlockState state, int stepX, int stepZ) {
+        return stairWalkUpCodeMatches(stairWalkUpCode(state), stepX, stepZ);
     }
 
     /**
@@ -207,6 +303,56 @@ public final class PathBlockRules {
             }
         }
         return false;
+    }
+
+    /**
+     * 门/栅栏门的朝向轴编码：{@code 0} = 不是门/栅栏门，{@code 1} = X 轴（朝东/西），
+     * {@code 2} = Z 轴（朝南/北）。用于判断穿越门时的通行方向。
+     */
+    public static int doorAxis(BlockState state) {
+        if (state == null) {
+            return 0;
+        }
+        Block block = state.getBlock();
+        if (!(block instanceof DoorBlock) && !(block instanceof FenceGateBlock)) {
+            return 0;
+        }
+        if (!state.contains(Properties.HORIZONTAL_FACING)) {
+            return 0;
+        }
+        Direction facing = state.get(Properties.HORIZONTAL_FACING);
+        return facing.getAxis() == Direction.Axis.X ? 1 : 2;
+    }
+
+    /**
+     * {@link #doorAxis(BlockState)} 的坐标便捷重载。
+     */
+    public static int doorAxis(World world, BlockPos pos) {
+        if (world == null || pos == null) {
+            return 0;
+        }
+        return doorAxis(world.getBlockState(pos));
+    }
+
+    public static boolean canStepAcrossDoor(World world, BlockPos from, BlockPos to) {
+        if (world == null || from == null || to == null) {
+            return true;
+        }
+        int dx = to.getX() - from.getX();
+        int dz = to.getZ() - from.getZ();
+        if (dx == 0 && dz == 0) {
+            return true;
+        }
+        int fromAxis = doorAxis(world, from);
+        int toAxis = doorAxis(world, to);
+        if (fromAxis == 0 && toAxis == 0) {
+            return true;
+        }
+        if (dx != 0 && dz != 0) {
+            return false;
+        }
+        int moveAxis = dx != 0 ? 1 : 2;
+        return (fromAxis == 0 || fromAxis == moveAxis) && (toAxis == 0 || toAxis == moveAxis);
     }
 
     /**
@@ -397,9 +543,22 @@ public final class PathBlockRules {
      *
      * <p>调用注意：水（含含水方块）也会让本方法返回 {@code true}。{@link #canWalkThrough} 在
      * 调用它之前已经先处理了“水可游过”的分支，所以不要调换两者的顺序。
+     *
+     * <p>本重载是结构判定：岩浆块属于危险方块，始终返回 {@code true}（不可进入）。
+     * 需要按冻结选项允许踩岩浆块时使用 {@link #avoidWalkingInto(BlockState, boolean)}。
      */
     public static boolean avoidWalkingInto(BlockState state) {
-        if (isHazardous(state)) {
+        return avoidWalkingInto(state, false);
+    }
+
+    /**
+     * {@link #avoidWalkingInto(BlockState)} 的可选岩浆块重载。
+     *
+     * @param allowWalkOnMagmaBlocks 为 {@code true} 时岩浆块不再按危险方块拒绝（其余危险/装饰/液体判定不变）
+     */
+    public static boolean avoidWalkingInto(BlockState state, boolean allowWalkOnMagmaBlocks) {
+        if (isHazardous(state)
+                && !(allowWalkOnMagmaBlocks && state.isOf(Blocks.MAGMA_BLOCK))) {
             // 火/岩浆/仙人掌/甜浆果/蜘蛛网/气泡柱/细雪/蜂蜜/营火/滴水石锥/垂滴叶/凋零玫瑰/末地传送门等
             return true;
         }
@@ -449,13 +608,32 @@ public final class PathBlockRules {
      * <p>与 Baritone 的另一处差异：Baritone 用 {@code isBlockNormalCube}（碰撞形状是否满方块）
      * 直接判定满方块；本模组用“宽度 + 顶面高度”检查，能同时接受楼梯/上半台阶这类
      * 非满方块但可踩的支撑面（Baritone 靠单独的 {@link StairsBlock}/{@link SlabBlock} 分支达到同样效果）。
+     *
+     * <p>本重载是结构判定：岩浆块属于危险方块，始终返回 {@code false}。
+     * 需要按冻结选项允许踩岩浆块时使用 {@link #canWalkOn(World, BlockPos, boolean)}。
      */
     public static boolean canWalkOn(World world, BlockPos pos) {
-        BlockState state = world.getBlockState(pos);
+        return canWalkOn(world, pos, false);
+    }
+
+    /**
+     * {@link #canWalkOn(World, BlockPos)} 的可选岩浆块重载。
+     *
+     * @param allowWalkOnMagmaBlocks 为 {@code true} 时岩浆块可作为可站立支撑（其余危险方块仍拒绝）
+     */
+    public static boolean canWalkOn(World world, BlockPos pos, boolean allowWalkOnMagmaBlocks) {
+        return canWalkOn(world, pos, world.getBlockState(pos), allowWalkOnMagmaBlocks);
+    }
+
+    /**
+     * {@link #canWalkOn(World, BlockPos, boolean)} 的已知状态版本（避免重复读取方块状态）。
+     */
+    public static boolean canWalkOn(World world, BlockPos pos, BlockState state, boolean allowWalkOnMagmaBlocks) {
         if (state.isAir()) {
             return false;
         }
-        if (isHazardous(state)) {
+        if (isHazardous(state)
+                && !(allowWalkOnMagmaBlocks && state.isOf(Blocks.MAGMA_BLOCK))) {
             return false; // 火/岩浆/岩浆块/蜘蛛网/细雪/蜂蜜/垂滴叶/滴水石锥等
         }
         // 纯液体方块（水/岩浆的源与流水）：被上面的 isHazardous 拦下（Blocks.WATER/Blocks.LAVA 都在危险清单里）
@@ -465,9 +643,14 @@ public final class PathBlockRules {
             return false;
         }
         Block block = state.getBlock();
-        if (block instanceof TrapdoorBlock
-                || block instanceof DoorBlock
+        // 栅栏/墙/玻璃板等连接型方块的碰撞盒由邻居决定，四向连接时可能铺满整格宽，
+        // 不能靠通用“宽度+高度”检查判为可站立支撑面（与 Baritone 一致：FenceBlock 永不 canWalkOn）。
+        if (block instanceof FenceBlock
                 || block instanceof FenceGateBlock
+                || block instanceof WallBlock
+                || block instanceof PaneBlock
+                || block instanceof TrapdoorBlock
+                || block instanceof DoorBlock
                 || block instanceof LadderBlock
                 || block instanceof VineBlock
                 || block instanceof ScaffoldingBlock
@@ -522,9 +705,65 @@ public final class PathBlockRules {
         return state.isOf(Blocks.GLASS) || block instanceof StainedGlassBlock;
     }
 
+    /**
+     * 是否为地表解析时应跳过的植被（树叶、原木、竹、仙人掌、藤蔓、花草/树苗等）：
+     * 这些方块可站立（树叶/原木/仙人掌碰撞盒满格）但不应被当作“地表”或目标落点。
+     */
+    public static boolean isSurfaceVegetation(BlockState state) {
+        if (state == null) {
+            return false;
+        }
+        Block block = state.getBlock();
+        if (state.isIn(BlockTags.LEAVES) || state.isIn(BlockTags.LOGS) || state.isIn(BlockTags.SAPLINGS)) {
+            return true;
+        }
+        if (block instanceof BambooBlock || block instanceof CactusBlock
+                || block instanceof VineBlock || block instanceof PlantBlock) {
+            return true;
+        }
+        return state.isIn(BlockTags.FLOWERS);
+    }
+
     // ------------------------------------------------------------------
     // 门 / 可开启方块
     // ------------------------------------------------------------------
+
+    /**
+     * 是否为可开合的木门（{@link BlockTags#WOODEN_DOORS}）。
+     * 对齐 Baritone {@code DoorBlock.isWoodenDoor(state)}，不含铁门与栅栏门。
+     */
+    public static boolean isWoodenDoor(BlockState state) {
+        return state != null
+                && state.getBlock() instanceof DoorBlock
+                && state.isIn(BlockTags.WOODEN_DOORS);
+    }
+
+    /**
+     * 门在方向 {@code side} 上是否可通行（未被门板挡住）。
+     *
+     * <p>对齐 Baritone {@code MovementHelper.isDoorPassable(state, side)}：
+     * 关闭状态下门板位于 {@code FACING} 的反侧，{@code side} 等于 {@code FACING}
+     * 表示正要穿过门板；打开后门绕铰链转到
+     * {@code HINGE == LEFT ? FACING.clockwise : FACING.counterClockwise}，
+     * {@code side} 等于该方向时门板仍挡路（需要点一下把门关回去让开）。
+     * {@code openDoors} 中目标格取行进方向、起点格取行进反方向作为 {@code side}。</p>
+     */
+    public static boolean isDoorPassable(BlockState state, Direction side) {
+        if (state == null || side == null || !(state.getBlock() instanceof DoorBlock)) {
+            return true;
+        }
+        if (!state.contains(Properties.OPEN)
+                || !state.contains(Properties.HORIZONTAL_FACING)
+                || !state.contains(Properties.DOOR_HINGE)) {
+            return true;
+        }
+        boolean open = state.get(Properties.OPEN);
+        Direction closedFacing = state.get(Properties.HORIZONTAL_FACING);
+        Direction openFacing = state.get(Properties.DOOR_HINGE) == DoorHinge.LEFT
+                ? closedFacing.rotateYClockwise()
+                : closedFacing.rotateYCounterclockwise();
+        return side != (open ? openFacing : closedFacing);
+    }
 
     /**
      * 是否为可手工开启的门类方块：木门（{@link BlockTags#WOODEN_DOORS}，不含铁门/铜门）或栅栏门。
@@ -534,6 +773,9 @@ public final class PathBlockRules {
      * 本模组保留 {@code allowOpenDoors} 开关：关掉时只有已经打开的门（碰撞为空）才可通行。
      */
     public static boolean isOpenableDoor(BlockState state) {
+        if (state == null) {
+            return false;
+        }
         Block block = state.getBlock();
         if (block instanceof DoorBlock) {
             return state.isIn(BlockTags.WOODEN_DOORS);
@@ -659,7 +901,7 @@ public final class PathBlockRules {
      *       这类方块被破坏后往往会让上方结构失去支撑，并触发重力坠落；</li>
      *   <li>正上方（{@code pos.up()}）是 {@link FallingBlock} → 不挖：挖掉本格会让上方的
      *       沙/砂砾在下一个 tick 落到玩家头上，见 {@link #hasFallingBlockAbove(World, BlockPos)}；</li>
-     *   <li>上下左右前后六个相邻格中任意一格含非空流体状态（水/岩浆/流水，以及含水方块）→ 不挖：
+     *   <li>正上方与四个水平相邻格中任意一格含非空流体状态（水/岩浆/流水，以及含水方块）→ 不挖：
      *       挖开这里等于在墙/坝上开了个口子，流体会灌进来把玩家冲走或造成伤害，
      *       见 {@link #hasAdjacentFluid(World, BlockPos)}。</li>
      * </ol>
@@ -702,7 +944,7 @@ public final class PathBlockRules {
         if (hasFallingBlockAbove(world, pos)) {
             return false; // 安全规则 2：正上方是坠落方块，挖了会塌落砸到玩家
         }
-        // 安全规则 3：相邻格含流体（水/岩浆/流水/含水方块）时不挖，避免开墙后流体涌入。
+        // 安全规则 3：正上方或水平相邻格含流体（水/岩浆/流水/含水方块）时不挖，避免开墙后流体涌入。
         return !hasAdjacentFluid(world, pos);
     }
 
@@ -882,6 +1124,44 @@ public final class PathBlockRules {
     }
 
     /**
+     * 节点（脚所在格）脚底到格子底部的真实高度比例（1.0 = 满格顶部，0.5 = 底部半砖，1/16 = 地毯）。
+     * 与 {@link #surfaceOffset16} 不同：后者只对低矮可踩方块记录小数偏移，普通满方块返回 0；
+     * 这里把普通支撑转换为 1.0，用于比较真实脚底高度差。节点支撑是 node.down()。
+     */
+    public static double supportTopFraction(World world, BlockPos node) {
+        if (world == null || node == null) {
+            return 1.0D;
+        }
+        BlockPos support = node.down();
+        BlockState state = world.getBlockState(support);
+        if (!isLowPassableBlock(state)) {
+            return 1.0D;
+        }
+        return surfaceOffset16(world, support, state) / 16.0D;
+    }
+
+    /** 低矮可穿过方块的顶面相对所在格底的偏移（格，0..15/16）。 */
+    public static double surfaceOffset(World world, BlockPos pos) {
+        if (world == null || pos == null) {
+            return 0.0D;
+        }
+        return surfaceOffset16(world, pos, world.getBlockState(pos)) / 16.0D;
+    }
+
+    /** 低矮可穿过方块（底部台阶、地毯、&lt;=2 层雪）的顶面相对所在格底的偏移（单位 1/16 格）。 */
+    public static int surfaceOffset16(World world, BlockPos pos, BlockState state) {
+        if (world == null || pos == null || !isLowPassableBlock(state)) {
+            return 0;
+        }
+        VoxelShape shape = state.getCollisionShape(world, pos);
+        if (shape.isEmpty()) {
+            return 0;
+        }
+        double maxY = Math.min(0.9375D, shape.getMax(Direction.Axis.Y));
+        return Math.max(0, Math.min(15, (int) Math.round(maxY * 16.0D)));
+    }
+
+    /**
      * 低矮“可通过”方块：底部半台阶、地毯、层数 &lt;= {@value #SNOW_LAYERS_MAX_PASSABLE} 的雪层。
      * 上半台阶/双层台阶返回 {@code false}。
      *
@@ -893,7 +1173,7 @@ public final class PathBlockRules {
      *   <li>Baritone 的 {@code allowWalkOnBottomSlab} 默认关闭，底部台阶在那边不算可走；这里固定按可走处理。</li>
      * </ul>
      */
-    private static boolean isLowPassableBlock(BlockState state) {
+    public static boolean isLowPassableBlock(BlockState state) {
         Block block = state.getBlock();
         if (block instanceof SlabBlock) {
             return state.get(SlabBlock.TYPE) == SlabType.BOTTOM;
@@ -920,5 +1200,60 @@ public final class PathBlockRules {
             return true;
         }
         return block instanceof SnowBlock;
+    }
+
+    /**
+     * 能否作为搭路/垫脚方块使用。不能只看 {@code BlockItem}：甘蔗、竹子、树苗、花、种子、
+     * 火把/告示牌/门/活板门/栅栏等虽然都是可放置物品，但不能稳定站在其上方或需要特殊附着面，
+     * 用它们搭路会导致“拿着甘蔗/种子反复瞄准却放不出去”。
+     * 这里要求默认方块状态本身满足 {@link #canWalkOn} 的支撑条件。
+     */
+    public static boolean isBridgePlaceable(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        Item item = stack.getItem();
+        if (!(item instanceof BlockItem blockItem)) {
+            return false;
+        }
+        if (item instanceof AliasedBlockItem
+                || item instanceof TallBlockItem
+                || item instanceof VerticallyAttachableBlockItem) {
+            return false;
+        }
+        Block block = blockItem.getBlock();
+        if (block instanceof PlantBlock) {
+            return false; // 甘蔗、竹子苗、树苗、花、作物、仙人掌类植物等
+        }
+        BlockState state = block.getDefaultState();
+        if (isHazardous(state)) {
+            return false;
+        }
+        if (block instanceof FenceBlock
+                || block instanceof WallBlock
+                || block instanceof PaneBlock
+                || block instanceof TrapdoorBlock
+                || block instanceof DoorBlock
+                || block instanceof FenceGateBlock
+                || block instanceof LadderBlock
+                || block instanceof VineBlock
+                || block instanceof ScaffoldingBlock
+                || isClimbable(state)) {
+            return false;
+        }
+        if (isBaritoneWalkOnYes(state)) {
+            return true;
+        }
+        VoxelShape shape = state.getCollisionShape(EmptyBlockView.INSTANCE, BlockPos.ORIGIN);
+        if (shape.isEmpty()) {
+            return false;
+        }
+        double widthX = shape.getMax(Direction.Axis.X) - shape.getMin(Direction.Axis.X);
+        double widthZ = shape.getMax(Direction.Axis.Z) - shape.getMin(Direction.Axis.Z);
+        if (widthX < FULL_FACE_MIN || widthZ < FULL_FACE_MIN) {
+            return false;
+        }
+        double maxY = shape.getMax(Direction.Axis.Y);
+        return maxY >= FULL_BLOCK_MIN_Y || isLowWalkableSupport(state);
     }
 }

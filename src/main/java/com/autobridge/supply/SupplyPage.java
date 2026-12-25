@@ -396,7 +396,7 @@ public final class SupplyPage {
         int textEnd = textStart + lines.size() * 15;
         int cardH = (textEnd - y) + 4 + (running ? 0 : 23) + 8;
         UiDraw.card(ctx, x, y, w, cardH);
-        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "自动补给");
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "自动补给 · SUPPLY");
         int ty = textStart;
         for (StatusLine line : lines) {
             ctx.drawText(tr, line.text(), x + pad, ty, line.color(), false);
@@ -507,7 +507,7 @@ public final class SupplyPage {
         int rowsH = count == 0 ? 24 : count * 38;
         int cardH = 28 + 16 + rowsH + 28 + 10;
         UiDraw.card(ctx, x, y, w, cardH);
-        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "补给箱");
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "补给箱 · CHESTS");
         drawGhostButton(ctx, tr, "supply:maptoggle", x + w - pad - 102, y + 5, 100, 18,
                 "地图标记：" + (SupplyConfig.showMapMarkers ? "开" : "关"), mouseX, mouseY, () -> {
                     SupplyConfig.showMapMarkers = !SupplyConfig.showMapMarkers;
@@ -586,7 +586,7 @@ public final class SupplyPage {
         int rows = SupplyConfig.ITEMS.size();
         int cardH = 28 + 16 + (rows == 0 ? 24 : rows * 46) + 10;
         UiDraw.card(ctx, x, y, w, cardH);
-        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "补给清单");
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "补给清单 · WISHLIST");
         if (rows > 0) {
             String clearKey = "clear";
             drawGhostButton(ctx, tr, "supply:clear", x + w - pad - 46, y + 5, 44, 18,
@@ -700,7 +700,7 @@ public final class SupplyPage {
         int pagerH = pages > 1 ? 26 : 0;
         int cardH = (gridTop - y) + gridH + pagerH + 10;
         UiDraw.card(ctx, x, y, w, cardH);
-        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "添加物品");
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, x + pad, y + 9, "添加物品 · PICKER");
 
         int sortW = 84;
         String sortLabel = supplyPickerTab == 0
@@ -824,12 +824,16 @@ public final class SupplyPage {
     private void drawSupplyTab(DrawContext ctx, TextRenderer tr, int mouseX, int mouseY,
                                int x, int y, int w, int h, String label, boolean active, Runnable action) {
         boolean hovered = UiDraw.inRect(mouseX, mouseY, x, y, w, h);
-        int fill = active ? UiTheme.ACCENT
+        int border = active
+                ? UiDraw.blend(UiTheme.ACCENT, UiTheme.ACCENT_HOVER, hovered ? 0.5F : 0.0F)
+                : (hovered ? UiTheme.BORDER_STRONG : UiTheme.BORDER);
+        int fill = active
+                ? UiDraw.blend(UiTheme.ACCENT, UiTheme.ACCENT_HOVER, hovered ? 0.35F : 0.0F)
                 : UiDraw.blend(UiTheme.CARD_ALT, UiTheme.ACCENT_DIM, hovered ? 1.0F : 0.0F);
-        UiDraw.roundedRect(ctx, x, y, w, h, 8, active ? UiTheme.ACCENT : UiTheme.BORDER);
+        UiDraw.roundedRect(ctx, x, y, w, h, 8, border);
         UiDraw.roundedRect(ctx, x + 1, y + 1, w - 2, h - 2, 7, fill);
         ctx.drawText(tr, label, x + (w - tr.getWidth(label)) / 2, y + (h - 8) / 2,
-                active ? 0xFFFFFFFF : UiTheme.TEXT, false);
+                active ? UiTheme.ON_ACCENT : (hovered ? UiTheme.ACCENT : UiTheme.TEXT), false);
         addPageHit(x, y, w, h, action);
     }
 
@@ -1060,7 +1064,7 @@ public final class SupplyPage {
             return;
         }
         ctx.fill(RenderLayer.getGuiOverlay(), contentX, viewTop, contentX + contentW + 8, viewBottom,
-                0x66000000);
+                UiTheme.BACKDROP);
         addPageHit(contentX, viewTop, contentW + 8, Math.max(1, viewBottom - viewTop),
                 this::closeSupplyQty);
         int popW = Math.max(220, Math.min(336, contentW - 24));
@@ -1074,10 +1078,10 @@ public final class SupplyPage {
         addPageHit(popX, popY, popW, popH, () -> {
         });
         ctx.fill(RenderLayer.getGuiOverlay(), popX - 1, popY - 1, popX + popW + 1, popY + popH + 1,
-                UiTheme.BORDER);
-        ctx.fill(RenderLayer.getGuiOverlay(), popX, popY, popX + popW, popY + popH, UiTheme.BG);
+                UiTheme.BORDER_STRONG);
+        ctx.fill(RenderLayer.getGuiOverlay(), popX, popY, popX + popW, popY + popH, UiTheme.CARD);
         UiDraw.card(ctx, popX, popY, popW, popH);
-        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, popX + 14, popY + 11, "设置补给数量");
+        UiDraw.cardTitle(ctx, tr, UiIcons.ACTIONS, popX + 14, popY + 11, "设置补给数量 · QTY");
         Item item = supplyQtyItem;
         ctx.drawItem(new ItemStack(item), popX + 14, popY + 34);
         ctx.drawText(tr, UiDraw.trim(tr, item.getName().getString(), popW - 52),

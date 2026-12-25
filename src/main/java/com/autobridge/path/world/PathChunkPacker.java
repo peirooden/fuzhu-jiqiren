@@ -12,6 +12,7 @@ import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
 
 import com.autobridge.path.model.PathBlockRules;
+import com.autobridge.path.model.SurfaceNavigation;
 /**
  * 把一个已加载的 {@link WorldChunk} 打包成 {@link PathChunkData}（参考 Baritone {@code cache.ChunkPacker}，
  * 但直接按本模组 {@link com.autobridge.path.model.PathWorldView} 的 7 个谓词 + 可破坏安全规则存储，而不是 Baritone 的
@@ -49,6 +50,8 @@ public final class PathChunkPacker {
         final int height = world.getHeight();
         final int sectionCount = height >> 4;
         final byte[][] sections = new byte[sectionCount][];
+        final byte[][] doorSections = new byte[sectionCount][];
+        final byte[][] stairSections = new byte[sectionCount][];
         final byte[][] auxSections = captureBreakability ? new byte[sectionCount][] : null;
 
         final ChunkSection[] chunkSections = chunk.getSectionArray();
@@ -66,6 +69,8 @@ public final class PathChunkPacker {
                 continue; // 整段空气：保持 null，查询时返回 AIR_MASK
             }
             final byte[] flags = new byte[SECTION_CELLS];
+            final byte[] doors = new byte[SECTION_CELLS];
+            byte[] stairs = null;
             final byte[] aux = auxSections != null ? new byte[SECTION_CELLS] : null;
             final int baseY = bottomY + (sy << 4);
 
@@ -80,6 +85,20 @@ public final class PathChunkPacker {
                         int mask = stateMask(world, state, cursor.set(worldX, y, worldZ),
                                 allowOpenDoors, captureBreakability, stateMasks);
                         flags[index] = (byte) mask;
+                        doors[index] = (byte) ((PathBlockRules.doorAxis(state) & 3)
+                                | (PathBlockRules.isSoulSand(state) ? PathChunkData.DOOR_FLAG_SOUL_SAND : 0)
+                                | (PathBlockRules.isMagmaBlock(state) ? PathChunkData.DOOR_FLAG_MAGMA_BLOCK : 0)
+                                | ((PathBlockRules.surfaceOffset16(world, cursor, state) & 0xF) << 3));
+                        int stairCode = PathBlockRules.stairWalkUpCode(state);
+                        if (stairCode != 0) {
+                            if (stairs == null) {
+                                stairs = new byte[PathChunkData.STAIR_SECTION_BYTES];
+                            }
+                            int shift = (index & 1) << 2;
+                            int byteIndex = index >>> 1;
+                            stairs[byteIndex] = (byte) ((stairs[byteIndex] & ~(0xF << shift))
+                                    | ((stairCode & 0xF) << shift));
+                        }
                         if (aux != null) {
                             Byte bits = auxBitsCache.get(state);
                             if (bits == null) {
@@ -92,6 +111,10 @@ public final class PathChunkPacker {
                 }
             }
             sections[sy] = flags;
+            doorSections[sy] = doors;
+            if (stairs != null) {
+                stairSections[sy] = stairs;
+            }
             if (auxSections != null) {
                 auxSections[sy] = aux;
             }
@@ -112,8 +135,16 @@ public final class PathChunkPacker {
             }
         }
 
-        return new PathChunkData(chunkX, chunkZ, bottomY, height, sections,
-                allowOpenDoors, captureBreakability, System.currentTimeMillis());
+        final int[] surfaceFeetY = new int[256];
+        final BlockPos.Mutable surfaceCursor = new BlockPos.Mutable();
+        for (int lz = 0; lz < 16; lz++) {
+            for (int lx = 0; lx < 16; lx++) {
+                surfaceFeetY[(lz << 4) | lx] = SurfaceNavigation.computeColumnSurface(
+                        world, chunk, originX + lx, originZ + lz, surfaceCursor);
+            }
+        }
+        return new PathChunkData(chunkX, chunkZ, bottomY, height, sections, doorSections, stairSections,
+                surfaceFeetY, allowOpenDoors, captureBreakability, System.currentTimeMillis());
     }
 
     private static int stateMask(ClientWorld world, BlockState state, BlockPos.Mutable pos,
@@ -127,7 +158,8 @@ public final class PathChunkPacker {
         if (PathBlockRules.canWalkThrough(world, pos, allowOpenDoors)) {
             mask |= PathChunkData.FLAG_PASSABLE;
         }
-        if (PathBlockRules.canWalkOn(world, pos)) {
+        // 结构判定：岩浆块不可站立，是否可踩由搜索/执行层结合冻结选项与岩浆块位决定。
+        if (PathBlockRules.canWalkOn(world, pos, false)) {
             mask |= PathChunkData.FLAG_WALKABLE_ON;
         }
         if (PathBlockRules.canFullyPassThrough(world, pos)) {

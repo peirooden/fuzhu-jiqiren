@@ -1,19 +1,19 @@
 package com.autobridge.map;
 
-import cn.net.rms.confluxmap.ConfluxMapClient;
-import cn.net.rms.confluxmap.core.config.ConfluxConfig;
-import cn.net.rms.confluxmap.core.loadstate.FullscreenDisplayMode;
+import cn.net.rms.abridgemap.AbridgeMapClient;
+import cn.net.rms.abridgemap.core.config.AbridgeMapConfig;
+import cn.net.rms.abridgemap.core.loadstate.FullscreenDisplayMode;
 import com.autobridge.config.PathingConfig;
 
 /**
  * 白紫设置页与地图配置之间的唯一适配层。
  *
  * <p>只暴露保留功能（基础地图、实体雷达、寻路叠加、结构标记、传送门标记）的设置，
- * 任何读写都经过 {@link ConfluxMapClient#config()} 与
- * {@link cn.net.rms.confluxmap.core.config.ConfigIo#save(ConfluxConfig)}，
+ * 任何读写都经过 {@link AbridgeMapClient#config()} 与
+ * {@link cn.net.rms.abridgemap.core.config.ConfigIo#save(AbridgeMapConfig)}，
  * 不暴露任何地图内部 Screen 或界面状态。</p>
  *
- * <p>全屏地图每帧直接读取同一个 {@link ConfluxConfig} 实例，所以这里修改字段并保存后
+ * <p>全屏地图每帧直接读取同一个 {@link AbridgeMapConfig} 实例，所以这里修改字段并保存后
  * 重新打开（或已打开时下一帧）就立即生效，无需调用界面私有方法。</p>
  */
 public final class MapSettings {
@@ -58,11 +58,11 @@ public final class MapSettings {
         PathingConfig.save();
     }
 
-    // ------------------------------------------------------------ 地图显示（ConfluxConfig）
+    // ------------------------------------------------------------ 地图显示（AbridgeMapConfig）
 
     /** 全屏地图显示模式：false = 地形（TERRAIN），true = 群系（BIOME）。 */
     public static boolean biomeMode() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config != null && config.fullscreenDisplayMode == FullscreenDisplayMode.BIOME;
     }
 
@@ -72,7 +72,7 @@ public final class MapSettings {
 
     /** 在地形 / 群系之间切换显示模式（旧版 CHUNK_LOAD_STATE 视为地形）。 */
     public static void toggleDisplayMode() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -84,12 +84,12 @@ public final class MapSettings {
 
     /** 全屏地图区块网格。 */
     public static boolean chunkGridEnabled() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.fullmapChunkGrid;
     }
 
     public static void toggleChunkGrid() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -100,12 +100,12 @@ public final class MapSettings {
     // ------------------------------------------------------------ 实体雷达
 
     public static boolean radarEnabled() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.radarEnabled;
     }
 
     public static void toggleRadar() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -114,12 +114,12 @@ public final class MapSettings {
     }
 
     public static boolean radarShowPlayers() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.radarShowPlayers;
     }
 
     public static void toggleRadarShowPlayers() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -128,12 +128,12 @@ public final class MapSettings {
     }
 
     public static boolean radarShowHostile() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.radarShowHostile;
     }
 
     public static void toggleRadarShowHostile() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -142,12 +142,12 @@ public final class MapSettings {
     }
 
     public static boolean radarShowPassive() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.radarShowPassive;
     }
 
     public static void toggleRadarShowPassive() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -156,12 +156,12 @@ public final class MapSettings {
     }
 
     public static boolean radarShowOther() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.radarShowOther;
     }
 
     public static void toggleRadarShowOther() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -173,12 +173,12 @@ public final class MapSettings {
 
     /** 全屏地图可能存在的结构标记（predictionShowStructures）。 */
     public static boolean structureMarkersEnabled() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.predictionShowStructures;
     }
 
     public static void toggleStructureMarkers() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -190,12 +190,12 @@ public final class MapSettings {
 
     /** 传送门标记总开关（下界传送门 / 末地传送门 / 末地折跃门）。 */
     public static boolean portalMarkersEnabled() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.portalMarkersEnabled;
     }
 
     public static void togglePortalMarkers() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -205,12 +205,12 @@ public final class MapSettings {
 
     /** 传送门图标牌（关闭时只保留区块高亮）。 */
     public static boolean portalIconsEnabled() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.portalIconsEnabled;
     }
 
     public static void togglePortalIcons() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -220,12 +220,12 @@ public final class MapSettings {
 
     /** 全屏地图显示下界传送门。 */
     public static boolean netherPortalsVisible() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.fullscreenNetherPortalsVisible;
     }
 
     public static void toggleNetherPortalsVisible() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -235,12 +235,12 @@ public final class MapSettings {
 
     /** 全屏地图显示末地折跃门。 */
     public static boolean endGatewaysVisible() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         return config == null || config.fullscreenEndGatewaysVisible;
     }
 
     public static void toggleEndGatewaysVisible() {
-        ConfluxConfig config = config();
+        AbridgeMapConfig config = config();
         if (config == null) {
             return;
         }
@@ -250,18 +250,18 @@ public final class MapSettings {
 
     // ------------------------------------------------------------ 内部读写
 
-    private static ConfluxConfig config() {
+    private static AbridgeMapConfig config() {
         try {
-            ConfluxMapClient client = ConfluxMapClient.get();
+            AbridgeMapClient client = AbridgeMapClient.get();
             return client == null ? null : client.config();
         } catch (RuntimeException | LinkageError e) {
             return null;
         }
     }
 
-    private static void save(ConfluxConfig config) {
+    private static void save(AbridgeMapConfig config) {
         try {
-            ConfluxMapClient client = ConfluxMapClient.get();
+            AbridgeMapClient client = AbridgeMapClient.get();
             if (client != null && client.configIo() != null) {
                 client.configIo().save(config);
             }

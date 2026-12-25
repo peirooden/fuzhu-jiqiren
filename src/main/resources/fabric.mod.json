@@ -12,11 +12,11 @@
   "environment": "client",
   "mixins": [
     "autobridge_special.mixins.json",
-    "confluxmap.mixins.json"
+    "abridgemap.mixins.json"
   ],
-  "accessWidener": "confluxmap.accesswidener",
+  "accessWidener": "abridgemap.accesswidener",
   "breaks": {
-    "confluxmap": "*"
+    "abridgemap": "*"
   },
   "entrypoints": {
     "client": [
@@ -28,5 +28,9 @@
     "minecraft": "~1.21.1",
     "java": ">=21",
     "fabric-api": "*"
+  },
+  "suggests": {
+    "litematica": "*",
+    "malilib": "*"
   }
 }

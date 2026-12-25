@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import com.autobridge.config.PathingConfig;
+import com.autobridge.path.cost.CalculationContext;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.math.BlockPos;
@@ -40,6 +41,10 @@ public final class MoveGeometry {
      * 导致执行层误以为每一步都是上台阶并反复起跳。这里在落地且脚下是低矮可站立方块时把 y 修正回路径空间。
      */
     public static BlockPos pathPos(World world, ClientPlayerEntity player) {
+        return pathPos(world, player, null);
+    }
+
+    public static BlockPos pathPos(World world, ClientPlayerEntity player, CalculationContext context) {
         if (player == null) {
             return null;
         }
@@ -47,8 +52,20 @@ public final class MoveGeometry {
         if (world == null || !player.isOnGround()) {
             return raw;
         }
-        if (PathBlockRules.canWalkOn(world, raw)) {
-            VoxelShape shape = world.getBlockState(raw).getCollisionShape(world, raw);
+        boolean allowMagma = context != null
+                ? context.allowWalkOnMagmaBlocks() : PathingConfig.allowWalkOnMagmaBlocks;
+        boolean allowDoors = context != null
+                ? context.allowOpenDoors() : PathingConfig.allowOpenDoors;
+        BlockState rawState = world.getBlockState(raw);
+        // 地毯 / 底部半砖 / 薄雪层本身属于 canWalkThrough（可穿过低方块），但玩家正踩在它的
+        // 碰撞面上时，脚部仍位于该方块坐标内；路径节点表示的是脚上方的空气格，必须修正到 raw.up()。
+        // 旧逻辑若同时要求 !canWalkThrough，会让这些低方块上的 playerPos 比路径节点低 1 格，
+        // 执行器每一步都误判为约 0.9 格上台阶并持续按跳跃键。
+        boolean walkable = PathBlockRules.canWalkOn(world, raw, allowMagma);
+        boolean lowWalkableSupport = PathBlockRules.isLowPassableBlock(rawState) && walkable;
+        if (lowWalkableSupport
+                || (walkable && !PathBlockRules.canWalkThrough(world, raw, allowDoors))) {
+            VoxelShape shape = rawState.getCollisionShape(world, raw);
             if (!shape.isEmpty() && shape.getMax(Direction.Axis.Y) < 0.999D) {
                 return raw.up();
             }
@@ -74,13 +91,17 @@ public final class MoveGeometry {
 
     /** 支撑方块四周可站立方块摘要（仅用于诊断日志）。 */
     public static String supportAnchorSummary(World world, BlockPos support) {
+        return supportAnchorSummary(world, support, PathingConfig.allowWalkOnMagmaBlocks);
+    }
+
+    public static String supportAnchorSummary(World world, BlockPos support, boolean allowMagma) {
         StringBuilder sb = new StringBuilder();
         for (Direction side : Direction.values()) {
             if (side == Direction.UP) {
                 continue;
             }
             BlockPos p = support.offset(side);
-            if (PathBlockRules.canWalkOn(world, p)) {
+            if (PathBlockRules.canWalkOn(world, p, allowMagma)) {
                 if (sb.length() > 0) {
                     sb.append(',');
                 }
@@ -181,19 +202,6 @@ public final class MoveGeometry {
         double rx = player.getX() - (from.getX() + 0.5D);
         double rz = player.getZ() - (from.getZ() + 0.5D);
         return Math.abs(rx * uz - rz * ux);
-    }
-
-    /** 玩家离“朝 (dx,dz) 方向那一侧方块边沿”的距离（跑酷贴边起跳用）。 */
-    public static double distanceToBlockEdgeToward(ClientPlayerEntity player, double dx, double dz) {
-        int bx = player.getBlockX();
-        int bz = player.getBlockZ();
-        if (Math.abs(dx) >= Math.abs(dz) && Math.abs(dx) > 1.0E-4D) {
-            return dx > 0.0D ? (bx + 1.0D) - player.getX() : player.getX() - bx;
-        }
-        if (Math.abs(dz) > 1.0E-4D) {
-            return dz > 0.0D ? (bz + 1.0D) - player.getZ() : player.getZ() - bz;
-        }
-        return 0.0D;
     }
 
     // ---------------------------------------------------------------- 合法站位（对齐 Baritone calculateValidPositions）
@@ -316,9 +324,9 @@ public final class MoveGeometry {
                 }
             }
             if (dy == -1 && steps == 1) {
-                for (int y = loY; y <= hiY; y++) {
-                    out.add(new BlockPos(src.getX() + dirX * 2, y, src.getZ() + dirZ * 2));
-                }
+                // 与 isPositionOnSegment 的 fakeDest 分支保持一致：冲过落点一格只允许在落点层（dest.y），
+                // 不是 src 层；旧实现把 loY..hiY 全加上，和逐点判定不等价。
+                out.add(new BlockPos(src.getX() + dirX * 2, dest.getY(), src.getZ() + dirZ * 2));
             }
             return out;
         }

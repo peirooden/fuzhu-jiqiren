@@ -1,5 +1,8 @@
 package com.autobridge.core;
 
+import net.minecraft.block.BlockState;
+import net.minecraft.block.DoorBlock;
+import net.minecraft.block.enums.DoubleBlockHalf;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
@@ -8,6 +11,7 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 
@@ -130,6 +134,125 @@ public final class BridgeAim {
                         return aimed;
                     }
                 }
+            }
+        }
+        // 小型/非完整方块（甘蔗、竹子等）的边界瞄准点可能落在碰撞箱外，改为尝试方块内部点
+        Aimed interior = aimAtBlockInterior(world, player, eye, pos, reach);
+        if (interior != null) {
+            return interior;
+        }
+        return null;
+    }
+
+    /**
+     * 瞄准一扇门（木门任意半格 / 栅栏门）。
+     *
+     * <p>门的碰撞/轮廓是薄片而不是整格方块：直接套 {@link #aimAtBlockFace} 的整方面中心
+     * 在玩家与门同格或眼睛位于上半格时经常打不到对应的门半格。这里对齐 Baritone
+     * “瞄准方块中心”的思路，优先朝真实轮廓箱中心（以及上下半格）采样，并接受同一扇门
+     * 任意半格的命中，解决站在门格内/上层挡住下层导致永远无法触发右键的问题。</p>
+     */
+    public static Aimed aimAtDoor(ClientPlayerEntity player, World world, BlockPos pos, double reach) {
+        if (player == null || world == null || pos == null) {
+            return null;
+        }
+        BlockPos[] halves = doorHalves(world, pos);
+        for (BlockPos half : halves) {
+            Aimed aimed = aimAtBlockFace(player, world, half, reach);
+            if (aimed != null && isAcceptedDoorHit(aimed.hit(), halves)) {
+                return aimed;
+            }
+        }
+        Vec3d eye = player.getEyePos();
+        for (BlockPos half : halves) {
+            BlockState state = world.getBlockState(half);
+            VoxelShape outline = state.getOutlineShape(world, half);
+            Box box;
+            if (outline.isEmpty()) {
+                box = new Box(half.getX(), half.getY(), half.getZ(),
+                        half.getX() + 1.0D, half.getY() + 1.0D, half.getZ() + 1.0D);
+            } else {
+                Box local = outline.getBoundingBox();
+                box = new Box(local.minX + half.getX(), local.minY + half.getY(), local.minZ + half.getZ(),
+                        local.maxX + half.getX(), local.maxY + half.getY(), local.maxZ + half.getZ());
+            }
+            double cx = (box.minX + box.maxX) * 0.5D;
+            double cy = (box.minY + box.maxY) * 0.5D;
+            double cz = (box.minZ + box.maxZ) * 0.5D;
+            double hx = (box.maxX - box.minX) * 0.25D;
+            double hy = (box.maxY - box.minY) * 0.25D;
+            double hz = (box.maxZ - box.minZ) * 0.25D;
+            Vec3d[] points = {
+                    new Vec3d(cx, cy, cz),
+                    new Vec3d(cx, cy - hy, cz),
+                    new Vec3d(cx, cy + hy, cz),
+                    new Vec3d(cx - hx, cy, cz - hz),
+                    new Vec3d(cx + hx, cy, cz + hz),
+                    new Vec3d(half.getX() + 0.5D, half.getY() + 0.5D, half.getZ() + 0.5D)
+            };
+            for (Vec3d point : points) {
+                double dx = eye.x - point.x;
+                double dy = eye.y - point.y;
+                double dz = eye.z - point.z;
+                double flat = Math.sqrt(dx * dx + dz * dz);
+                float yaw = (float) Math.toDegrees(Math.atan2(dx, -dz));
+                float pitch = (float) Math.toDegrees(Math.atan2(dy, flat));
+                BlockHitResult hit = raycast(world, player, eye, yaw, pitch, reach);
+                if (hit != null && isAcceptedDoorHit(hit, halves)) {
+                    return new Aimed(yaw, pitch, hit);
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 同一扇门的上下半格（非门方块只返回自身）。 */
+    public static BlockPos[] doorHalves(World world, BlockPos pos) {
+        BlockState state = world.getBlockState(pos);
+        if (state.getBlock() instanceof DoorBlock && state.contains(DoorBlock.HALF)) {
+            BlockPos lower = state.get(DoorBlock.HALF) == DoubleBlockHalf.UPPER ? pos.down() : pos;
+            BlockPos upper = lower.up();
+            if (world.getBlockState(lower).getBlock() instanceof DoorBlock
+                    && world.getBlockState(upper).getBlock() instanceof DoorBlock) {
+                return new BlockPos[]{lower, upper};
+            }
+        }
+        return new BlockPos[]{pos};
+    }
+
+    private static boolean isAcceptedDoorHit(BlockHitResult hit, BlockPos[] halves) {
+        if (hit == null) {
+            return false;
+        }
+        BlockPos hitPos = hit.getBlockPos();
+        for (BlockPos half : halves) {
+            if (hitPos.equals(half)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Aimed aimAtBlockInterior(World world, ClientPlayerEntity player, Vec3d eye,
+                                            BlockPos blockPos, double reach) {
+        double[][] points = {
+                {0.5D, 0.5D, 0.5D},
+                {0.5D, 0.75D, 0.5D},
+                {0.5D, 0.25D, 0.5D},
+                {0.4D, 0.5D, 0.4D},
+                {0.6D, 0.5D, 0.6D}
+        };
+        for (double[] p : points) {
+            Vec3d point = new Vec3d(blockPos.getX() + p[0], blockPos.getY() + p[1], blockPos.getZ() + p[2]);
+            double dx = eye.x - point.x;
+            double dy = eye.y - point.y;
+            double dz = eye.z - point.z;
+            double flat = Math.sqrt(dx * dx + dz * dz);
+            float yaw = (float) Math.toDegrees(Math.atan2(dx, -dz));
+            float pitch = (float) Math.toDegrees(Math.atan2(dy, flat));
+            BlockHitResult hit = raycast(world, player, eye, yaw, pitch, reach);
+            if (hit != null && hit.getBlockPos().equals(blockPos)) {
+                return new Aimed(yaw, pitch, hit);
             }
         }
         return null;

@@ -1,9 +1,12 @@
 package com.autobridge;
 
-import cn.net.rms.confluxmap.ConfluxMapClient;
+import cn.net.rms.abridgemap.AbridgeMapClient;
 import com.autobridge.config.BridgeConfig;
 import com.autobridge.config.ControlBridgeConfig;
 import com.autobridge.config.PathingConfig;
+import com.autobridge.build.BuildConfig;
+import com.autobridge.build.BuildPathingConfig;
+import com.autobridge.build.BuildManager;
 import com.autobridge.control.AiControl;
 import com.autobridge.control.ControlBridge;
 import com.autobridge.core.BridgeController;
@@ -11,7 +14,7 @@ import com.autobridge.core.FreeCamera;
 import com.autobridge.core.VanillaInteraction;
 import com.autobridge.food.AutoEat;
 import com.autobridge.food.EatConfig;
-import com.autobridge.map.ConfluxMapIntegration;
+import com.autobridge.map.AbridgeMapIntegration;
 import com.autobridge.map.MapActionExecutor;
 import com.autobridge.mining.MineConfig;
 import com.autobridge.mining.MineMapExecutor;
@@ -55,6 +58,9 @@ public class AutoBridgeClient implements ClientModInitializer {
         com.autobridge.util.Log.setDebugEnabled(Edition.DEV);
         BridgeConfig.load();
         PathingConfig.load();
+        com.autobridge.ui.UiTheme.applySkinByName(PathingConfig.uiSkin);
+        BuildConfig.load();
+        BuildPathingConfig.load();
         MineConfig.load();
         EatConfig.load();
         VisualConfig.load();
@@ -62,8 +68,8 @@ public class AutoBridgeClient implements ClientModInitializer {
         SupplyChestCache.load();
         SupplyMapMarkers.register();
         ControlBridgeConfig.load();
-        new ConfluxMapClient().onInitializeClient();
-        ConfluxMapIntegration.onInitialize();
+        new AbridgeMapClient().onInitializeClient();
+        AbridgeMapIntegration.onInitialize();
         KeyBindings.register();
         PathRenderer.register();
         MineRenderer.register();
@@ -84,6 +90,7 @@ public class AutoBridgeClient implements ClientModInitializer {
         ClientTickEvents.START_CLIENT_TICK.register(AiControl::tick);
         ClientTickEvents.START_CLIENT_TICK.register(VanillaInteraction::applyTick);
         ClientTickEvents.END_CLIENT_TICK.register(CONTROLLER::tickEnd);
+        ClientTickEvents.END_CLIENT_TICK.register(client -> BuildManager.tick(client));
         ClientTickEvents.END_CLIENT_TICK.register(MapActionExecutor.INSTANCE::tick);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             try {
@@ -108,6 +115,7 @@ public class AutoBridgeClient implements ClientModInitializer {
             MineMapExecutor.INSTANCE.reset();
             CraftingRecipeIndex.invalidate();
             SupplyChestCache.save();
+            BuildManager.onWorldChanged();
             try {
                 WorldCacheService.getInstance().shutdown();
             } catch (RuntimeException e) {

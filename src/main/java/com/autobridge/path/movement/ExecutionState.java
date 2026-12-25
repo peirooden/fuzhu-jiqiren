@@ -1,5 +1,6 @@
 package com.autobridge.path.movement;
 
+import net.minecraft.block.BlockState;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 
@@ -78,6 +79,8 @@ public final class ExecutionState {
     // ---------------------------------------------------------------- 挖掘
 
     public BlockPos breakingPos;
+    /** 开始挖该格前的方块状态（detour 判定必须用破坏前状态）。 */
+    public BlockState breakingBeforeState;
     public Direction breakingSide = Direction.UP;
     public int breakingTicks = 0;
     public int breakingMaxTicks = 400;
@@ -95,12 +98,6 @@ public final class ExecutionState {
     public int placingTicks = 0;
     public int placeCooldownTicks = 0;
 
-    /**
-     * 放置时为了找可见角度/安全站位而离开当前路径段：在真正推进节点或重算前暂停
-     * {@code snapToValidSegment} 回退与偏离判定，避免“移开找角度 → 被判定回退 → 再前进”的循环。
-     */
-    public boolean placementRelocating = false;
-
     // ---------------------------------------------------------------- 输入接管标记
 
     /** 寻路自己按下了跳跃键（要在结束/暂停时松开）。 */
@@ -112,10 +109,10 @@ public final class ExecutionState {
     // ---------------------------------------------------------------- 当前移动 / 前瞻 / 疾跑
 
     /** 当前正在执行的移动（每 tick 由执行器按世界状态重新分类）。 */
-    public PathMove currentMove;
+    public Movement currentMove;
 
     /** 下一步（找不到时为 {@code null}）。 */
-    public PathMove nextMove;
+    public Movement nextMove;
 
     /** 本 tick 是否请求自动疾跑（由 {@code SprintPlanner} 给出）。 */
     public boolean sprintRequested = false;
@@ -143,11 +140,6 @@ public final class ExecutionState {
                 && this.placingPos == null
                 && !this.placingPillar
                 && this.openingDoorPos == null;
-    }
-
-    /** 当前是否处于“不可中断动作”阶段。 */
-    public boolean isBusyAction() {
-        return this.phase == Phase.BREAKING || this.phase == Phase.PLACING || this.phase == Phase.OPENING_DOOR;
     }
 
     /**
@@ -188,7 +180,6 @@ public final class ExecutionState {
         this.lastPos = playerPos;
         this.ticksAway = 0;
         this.backtracks = 0;
-        this.placementRelocating = false;
         this.currentMove = null;
         this.nextMove = null;
         this.sprintRequested = false;
@@ -220,7 +211,6 @@ public final class ExecutionState {
         this.segmentTicks = 0;
         this.segmentIndex = -1;
         this.stuckTicks = 0;
-        this.placementRelocating = false;
         this.stuckAnchorValid = false;
         this.lastPos = null;
         this.lastBacktrackFrom = -1;
@@ -243,7 +233,6 @@ public final class ExecutionState {
         this.backtracks = 0;
         this.ticksAway = 0;
         this.segmentTicks = 0;
-        this.placementRelocating = false;
     }
 
     @Override

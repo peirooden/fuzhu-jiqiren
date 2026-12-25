@@ -17,6 +17,7 @@ import java.util.List;
 import com.autobridge.path.model.Goal;
 import com.autobridge.path.model.GoalBlock;
 import com.autobridge.path.model.GoalNear;
+import com.autobridge.path.model.GoalSurfaceXZ;
 /** 世界内路径折线与目标框渲染。 */
 public final class PathRenderer {
 
@@ -72,6 +73,12 @@ public final class PathRenderer {
                     gn.getX(), gn.getY(), gn.getZ(),
                     gn.getX() + 1.0D, gn.getY() + 1.0D, gn.getZ() + 1.0D);
             WorldRenderer.drawBox(stack, vc, box, 0.2F, 1.0F, 0.9F, 0.8F);
+        } else if (goal instanceof GoalSurfaceXZ surfaceGoal && surfaceGoal.hasPreferredY()) {
+            int gy = surfaceGoal.getPreferredY();
+            Box box = new Box(
+                    surfaceGoal.getX() + 0.05D, gy + 0.05D, surfaceGoal.getZ() + 0.05D,
+                    surfaceGoal.getX() + 0.95D, gy + 0.95D, surfaceGoal.getZ() + 0.95D);
+            WorldRenderer.drawBox(stack, vc, box, 1.0F, 0.85F, 0.2F, 0.8F);
         }
 
         stack.pop();

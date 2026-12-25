@@ -1,44 +1,52 @@
 package com.autobridge.path.cost;
 
+import java.util.function.Predicate;
+
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.math.BlockPos;
 
 import com.autobridge.path.model.ActionCosts;
 import com.autobridge.path.model.PathWorldView;
+import com.autobridge.path.movement.FailedMoves;
+import com.autobridge.path.movement.SwimStalls;
 /**
  * 冻结的寻路计算上下文（参考 Baritone {@code pathing.movement.CalculationContext}）。
  *
- * <p>把“搜索开始时的玩家/库存/附魔/配置”一次性在主线程捕获为不可变值对象，之后 {@link com.autobridge.path.PathSearch}
+ * <p>把“搜索开始时的玩家/库存/附魔/配置”一次性在主线程捕获为不可变值对象，之后 {@link com.autobridge.path.search.PathSearch}
  * 或后台搜索线程只读本类，<b>不会</b>访问 {@link ClientPlayerEntity} 或 {@link ClientWorld}。
  * 与 {@link PathWorldView}（世界数据视图）解耦：本类不持有世界，只在少数重载中接收调用方传入的只读视图
  * （例如 {@link #costOfPlacingAt(PathWorldView, int, int, int)}、{@link #breakCostAt(PathWorldView, int, int, int)}）。
  *
  * <h2>已覆盖的能力</h2>
  * <ul>
- *   <li>放置：{@link #costOfPlacingAt(int, int, int)} / {@link #canPlaceBlock(int, int, int)} /
- *       {@link #canPlaceBlock(PathWorldView, int, int, int)}，与执行器 {@code ensureBlockInHand}
+ *   <li>放置：{@link #costOfPlacingAt(int, int, int)} /
+ *       {@link #costOfPlacingAt(PathWorldView, int, int, int)}，与执行器 {@code ensureBlockInHand}
  *       一致地检查快捷栏 + 副手的可放置方块；支持流体源/流动流体禁放设置；</li>
- *   <li>挖掘：{@link #miningDurationTicks(BlockState)} / {@link #miningDurationTicks(BlockState, boolean)}
+ *   <li>挖掘：{@link #miningDurationTicks(BlockState, boolean)}
  *       按最佳工具、效率/急迫/挖掘疲劳、水下速掘（Aqua Affinity）与硬度估算耗时；
  *       {@link #breakCostAt(BlockState)}、{@link #breakCostAt(PathWorldView, int, int, int)}
  *       叠加允许挖掘开关与额外惩罚；</li>
  *   <li>移动：{@link #canSprint()}（允许疾跑且饥饿 &gt; 6）、{@link #waterWalkSpeed(boolean)}
- *       （游泳/涉水，对应 Baritone 的 waterWalkSpeed）、{@link #soulSandSpeedFactor()}（灵魂沙 0.4 减速）、
- *       {@link #allowWalkOnMagmaBlocks()}；</li>
- *   <li>水桶：{@link #hasWaterBucket()}、{@link #hasWaterBucketInHotbar()}、{@link #canWaterBucketFall()}
+ *       （游泳/涉水，对应 Baritone 的 waterWalkSpeed）、{@link #soulSandWalkCost()}（灵魂沙 58% 速度，
+ *       灵魂疾行靴子按普通步行）、{@link #allowWalkOnMagmaBlocks()}；</li>
+ *   <li>坠落：{@link #fallDamage(int)} / {@link #canAffordFall(int)} 基于冻结的生命值 + 伤害吸收；</li>
+ *   <li>水桶：{@link #hasWaterBucketInHotbar()}、{@link #canWaterBucketFall()}
  *       （允许落地水桶 && 非下界 && 快捷栏/副手有水桶）；{@link #placeBucketCost()}；</li>
- *   <li>附魔：{@link #frostWalkerLevel()}、{@link #hasFrostWalker()}、{@link #hasAquaAffinity()}、
- *       {@link #respirationLevel()}、{@link #toolSet()}。</li>
+ *   <li>附魔：{@link #aquaAffinityLevel()}。</li>
  * </ul>
  *
  * <h2>明确未实现 / 范围限制</h2>
  * <ul>
  *   <li>没有实现 Baritone 的 {@code allowBreakAnyway} 黑名单/白名单、领地保护（{@code isPossiblyProtected}）、
  *       {@code worldBorder.canPlaceAt} 的放置边界检查；</li>
- *   <li>霜行者只作为附魔等级暴露（{@link #frostWalkerLevel()}），未把水面当冰面纳入 A* 移动生成；</li>
- *   <li>岩浆块可站立只作为设置暴露（{@link #allowWalkOnMagmaBlocks()}），当前 {@code PathBlockRules}
- *       仍按危险方块拒绝岩浆块，寻路默认不会踩岩浆块；</li>
+ *   <li>霜行者未把水面当冰面纳入 A* 移动生成（玩家状态快照仍保留附魔等级）；</li>
+ *   <li>岩浆块可站立由冻结选项 {@link #allowWalkOnMagmaBlocks()} 控制：结构视图/规则始终把岩浆块当作危险方块，
+ *       搜索/执行层需要结合该选项与 {@code PathWorldView.isMagmaBlock} 或
+ *       {@code PathBlockRules.canWalkOn(world, pos, allowWalkOnMagmaBlocks)} 才能踩岩浆块；</li>
  *   <li>水下挖掘惩罚依赖调用方传入 {@code underwater} 标志（{@link #miningDurationTicks(BlockState, boolean)}），
  *       缓存/快照视图不保存方块状态，故 {@code PathSearch} 仍优先使用视图自带的逐格挖掘代价；</li>
  *   <li>没有捕获潮涌能量/水下移动效率等 1.21.1 之外的属性加成。</li>
@@ -48,8 +56,36 @@ public final class CalculationContext {
 
     private final PathingOptions options;
     private final PlayerStateSnapshot playerState;
+    /**
+     * 仅由通用 API {@link #withProtectedBlocks(LongOpenHashSet)} 显式设置的硬保护坐标集合。
+     * 建筑施工上下文 {@link #withBuilderRules} 有意不填充此集合：建筑寻路对正确蓝图/保留脚手架
+     * 使用 BuilderRules 高倍率（10x/1000x）而非硬禁止，确保被困时仍可应急挖开。
+     */
+    private final LongOpenHashSet protectedBlocks;
+
+    /** 搜索开始时冻结的执行失败边记忆（只进 A* 代价，不进 executor 实时重算）。 */
+    private final FailedMoves.Snapshot failedMoves;
+
+    /** 搜索开始时冻结的游泳卡住边记忆。 */
+    private final SwimStalls.Snapshot swimStalls;
+
+    /** 禁止寻路层自动放置方块的坐标集（建筑施工中所有蓝图目标格：由 Builder 自己按朝向放置）。 */
+    private final LongOpenHashSet placeBlocked;
+
+    /** 建筑施工专用的逐格规则快照（蓝图、账本、保留脚手架等）；普通任务为 null。 */
+    private final BuilderRules builderRules;
 
     public CalculationContext(PathingOptions options, PlayerStateSnapshot playerState) {
+        this(options, playerState, new LongOpenHashSet(),
+                FailedMoves.Snapshot.NONE, SwimStalls.Snapshot.NONE, new LongOpenHashSet(), null);
+    }
+
+    private CalculationContext(PathingOptions options, PlayerStateSnapshot playerState,
+                               LongOpenHashSet protectedBlocks,
+                               FailedMoves.Snapshot failedMoves,
+                               SwimStalls.Snapshot swimStalls,
+                               LongOpenHashSet placeBlocked,
+                               BuilderRules builderRules) {
         if (options == null) {
             throw new NullPointerException("options");
         }
@@ -58,6 +94,171 @@ public final class CalculationContext {
         }
         this.options = options;
         this.playerState = playerState;
+        this.protectedBlocks = protectedBlocks == null ? new LongOpenHashSet() : protectedBlocks;
+        this.failedMoves = failedMoves == null ? FailedMoves.Snapshot.NONE : failedMoves;
+        this.swimStalls = swimStalls == null ? SwimStalls.Snapshot.NONE : swimStalls;
+        this.placeBlocked = placeBlocked == null ? new LongOpenHashSet() : placeBlocked;
+        this.builderRules = builderRules;
+    }
+
+    /**
+     * 建筑任务的逐格规则冻结快照：由主线程的 {@code BuilderCalculationContext} 拷贝而来，
+     * 之后搜索/执行线程只读。保留脚手架与蓝图块采用高倍率而不是 INF（被困时可应急拆开）。
+     */
+    public static final class BuilderRules {
+        final LongOpenHashSet blueprintCorrect;
+        final LongOpenHashSet keptScaffold;
+        final LongOpenHashSet ledgerScaffold;
+        final LongOpenHashSet ledgerSolid;
+        final LongOpenHashSet ledgerDetour;
+        final LongOpenHashSet allowedThrowaway;
+        final LongOpenHashSet keepProhibited;
+        final LongOpenHashSet aimed;
+        final LongOpenHashSet blueprintAir;
+        final LongOpenHashSet blueprintPlaceable;
+        final LongOpenHashSet placeBlocked;
+        final boolean creativeAvailable;
+
+        BuilderRules(com.autobridge.build.BuilderCalculationContext b) {
+            this.blueprintCorrect = b.protectedBlueprintPositions();
+            this.keptScaffold = b.keptScaffoldPositions();
+            this.ledgerScaffold = b.ledgerScaffoldPositions();
+            this.ledgerSolid = b.ledgerSolidPositions();
+            this.ledgerDetour = b.ledgerDetourPositions();
+            this.allowedThrowaway = b.allowedThrowawayPositions();
+            this.keepProhibited = b.keepProhibitedPositions();
+            this.aimed = b.aimedPositions();
+            this.blueprintAir = b.blueprintAir();
+            this.blueprintPlaceable = b.blueprintPlaceable();
+            this.placeBlocked = b.placeBlockedPositions();
+            this.creativeAvailable = b.creativeAvailable();
+        }
+
+        boolean isThrowawayAllowedAt(long cell) {
+            if (allowedThrowaway.contains(cell)) {
+                return true;
+            }
+            if (blueprintCorrect.contains(cell) || keptScaffold.contains(cell) || ledgerScaffold.contains(cell)
+                    || ledgerSolid.contains(cell) || ledgerDetour.contains(cell) || keepProhibited.contains(cell)
+                    || aimed.contains(cell) || blueprintPlaceable.contains(cell)) {
+                return false;
+            }
+            if (blueprintAir.contains(cell)) {
+                return true;
+            }
+            return !placeBlocked.contains(cell);
+        }
+
+        boolean isPlaceForbidden(long cell) {
+            if (allowedThrowaway.contains(cell)) {
+                return false;
+            }
+            if (ledgerDetour.contains(cell) || ledgerSolid.contains(cell)) {
+                return true;
+            }
+            if (blueprintPlaceable.contains(cell)) {
+                return false;
+            }
+            if (blueprintAir.contains(cell)) {
+                return false;
+            }
+            if (keptScaffold.contains(cell) || blueprintCorrect.contains(cell)) {
+                return true;
+            }
+            return placeBlocked.contains(cell) || keepProhibited.contains(cell) || aimed.contains(cell);
+        }
+
+        boolean isBlueprintAir(long cell) {
+            return blueprintAir.contains(cell);
+        }
+
+        boolean isBlueprintPlaceable(long cell) {
+            return blueprintPlaceable.contains(cell);
+        }
+
+        boolean isBlueprintCorrect(long cell) {
+            return blueprintCorrect.contains(cell);
+        }
+
+        boolean isKeptScaffold(long cell) {
+            return keptScaffold.contains(cell) || ledgerScaffold.contains(cell);
+        }
+
+        boolean isLedgerSolid(long cell) {
+            return ledgerSolid.contains(cell);
+        }
+
+        boolean isLedgerDetour(long cell) {
+            return ledgerDetour.contains(cell);
+        }
+
+        boolean isAllowedThrowaway(long cell) {
+            return allowedThrowaway.contains(cell);
+        }
+
+        boolean isKeepProhibited(long cell) {
+            return keepProhibited.contains(cell);
+        }
+
+        boolean isAimed(long cell) {
+            return aimed.contains(cell);
+        }
+    }
+
+    /**
+     * 复制上下文并接入建筑施工逐格规则（Set 全部防御性拷贝，线程只读）。
+     * 有意保持 protectedBlocks 为空：建筑不设硬禁止挖块集合，正确蓝图/脚手架由 breakCostMultiplierAt 高倍率保护。
+     */
+    public CalculationContext withBuilderRules(com.autobridge.build.BuilderCalculationContext builderContext) {
+        if (builderContext == null) {
+            return this;
+        }
+        BuilderRules rules = new BuilderRules(builderContext);
+        return new CalculationContext(this.options, this.playerState, new LongOpenHashSet(),
+                this.failedMoves, this.swimStalls, rules.placeBlocked, rules);
+    }
+
+    public boolean hasBuilderRules() {
+        return this.builderRules != null;
+    }
+
+    public boolean isLedgerDetour(int x, int y, int z) {
+        return this.builderRules != null && this.builderRules.isLedgerDetour(BlockPos.asLong(x, y, z));
+    }
+
+    public boolean isKeptScaffold(int x, int y, int z) {
+        return this.builderRules != null && this.builderRules.isKeptScaffold(BlockPos.asLong(x, y, z));
+    }
+
+    public boolean isBlueprintCorrect(int x, int y, int z) {
+        return this.builderRules != null && this.builderRules.isBlueprintCorrect(BlockPos.asLong(x, y, z));
+    }
+
+    public boolean isThrowawayAllowedAt(int x, int y, int z) {
+        return isThrowawayAllowedAt(BlockPos.asLong(x, y, z));
+    }
+
+    public boolean isThrowawayAllowedAt(BlockPos cell) {
+        return cell != null && isThrowawayAllowedAt(cell.asLong());
+    }
+
+    public boolean isThrowawayAllowedAt(long cell) {
+        if (this.builderRules != null) {
+            return this.builderRules.isThrowawayAllowedAt(cell);
+        }
+        return !this.placeBlocked.contains(cell);
+    }
+
+    public boolean isAimedCell(int x, int y, int z) {
+        return this.builderRules != null && this.builderRules.isAimed(BlockPos.asLong(x, y, z));
+    }
+
+    public boolean creativeSupplyAvailable() {
+        return this.builderRules != null && this.builderRules.creativeAvailable;
+    }
+
+    public boolean blueprintPlacementAllowed(int x, int y, int z) {
+        return this.builderRules != null && this.builderRules.isBlueprintPlaceable(BlockPos.asLong(x, y, z));
     }
 
     /**
@@ -68,7 +269,18 @@ public final class CalculationContext {
      * @param player 玩家（可为 {@code null}，此时按空手/无物品/满饥饿估算）
      */
     public static CalculationContext capture(ClientWorld world, ClientPlayerEntity player) {
-        return new CalculationContext(PathingOptions.fromConfig(), PlayerStateSnapshot.capture(world, player));
+        return capture(world, player, stack -> true);
+    }
+
+    /** 同上，但只统计满足 {@code throwawayAllowed} 的可放置方块（挖矿时排除原木等目标资源）。 */
+    public static CalculationContext capture(ClientWorld world, ClientPlayerEntity player,
+                                             Predicate<ItemStack> throwawayAllowed) {
+        PathingOptions options = PathingOptions.fromConfig();
+        if (player != null && !player.canModifyBlocks()) {
+            // 冒险/旁观模式无法破坏方块：搜索阶段直接禁掉破块，避免规划出靠挖方块才能走的路径
+            options = options.withAllowBreak(false);
+        }
+        return new CalculationContext(options, PlayerStateSnapshot.capture(world, player, throwawayAllowed));
     }
 
     /**
@@ -81,6 +293,102 @@ public final class CalculationContext {
         return new CalculationContext(options, PlayerStateSnapshot.capture(world, player));
     }
 
+    /** 复制一份上下文，仅覆盖保护方块集合（建筑施工中已正确完成的蓝图目标）。 */
+    public CalculationContext withProtectedBlocks(LongOpenHashSet blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return this.protectedBlocks.isEmpty() ? this
+                    : new CalculationContext(this.options, this.playerState, new LongOpenHashSet(),
+                            this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+        }
+        LongOpenHashSet copy = new LongOpenHashSet(blocks);
+        return new CalculationContext(this.options, this.playerState, copy,
+                this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+    }
+
+    /** 复制上下文并设置“禁止寻路自动放置”的坐标集（建筑蓝图格子，由 Builder 自行精确放置）。 */
+    public CalculationContext withPlaceBlocked(LongOpenHashSet blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return this.placeBlocked.isEmpty() ? this
+                    : new CalculationContext(this.options, this.playerState, this.protectedBlocks,
+                            this.failedMoves, this.swimStalls, new LongOpenHashSet(), this.builderRules);
+        }
+        LongOpenHashSet copy = new LongOpenHashSet(blocks);
+        return new CalculationContext(this.options, this.playerState, this.protectedBlocks,
+                this.failedMoves, this.swimStalls, copy, this.builderRules);
+    }
+
+    public boolean isPlaceBlocked(int x, int y, int z) {
+        long cell = BlockPos.asLong(x, y, z);
+        if (this.builderRules != null) {
+            return this.builderRules.isPlaceForbidden(cell);
+        }
+        return !this.placeBlocked.isEmpty() && this.placeBlocked.contains(cell);
+    }
+
+    /** 复制上下文并替换寻路选项，同时保留已经冻结的玩家状态、蓝图保护集合与反馈快照。 */
+    public CalculationContext withOptions(PathingOptions newOptions) {
+        if (newOptions == null || newOptions == this.options) {
+            return this;
+        }
+        return new CalculationContext(newOptions, this.playerState, this.protectedBlocks,
+                this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+    }
+
+    /** 复制上下文并替换执行失败/游泳卡住记忆快照（只在搜索开始前调用）。 */
+    public CalculationContext withMoveFeedback(FailedMoves.Snapshot failedMoves,
+                                               SwimStalls.Snapshot swimStalls) {
+        FailedMoves.Snapshot fm = failedMoves == null ? FailedMoves.Snapshot.NONE : failedMoves;
+        SwimStalls.Snapshot ss = swimStalls == null ? SwimStalls.Snapshot.NONE : swimStalls;
+        if (fm == this.failedMoves && ss == this.swimStalls) {
+            return this;
+        }
+        return new CalculationContext(this.options, this.playerState, this.protectedBlocks, fm, ss,
+                this.placeBlocked, this.builderRules);
+    }
+
+    /** A* 专用偏好惩罚：失败边 + 游泳卡住边。只加进搜索边代价，不参与执行器实时重算。 */
+    public double moveFailurePenalty(int x, int y, int z, int destX, int destY, int destZ) {
+        double failed = this.failedMoves.penalty(x, y, z, destX, destY, destZ);
+        double stall = this.swimStalls.penalty(x, y, z, destX, destY, destZ);
+        if (!Double.isFinite(failed) || failed < 0.0D) {
+            failed = 0.0D;
+        }
+        if (!Double.isFinite(stall) || stall < 0.0D) {
+            stall = 0.0D;
+        }
+        double sum = failed + stall;
+        return Double.isFinite(sum) && sum < ActionCosts.COST_INF ? sum : ActionCosts.COST_INF;
+    }
+
+    public boolean isProtectedBlock(int x, int y, int z) {
+        return !this.protectedBlocks.isEmpty()
+                && this.protectedBlocks.contains(BlockPos.asLong(x, y, z));
+    }
+
+    /** 复制一份上下文，仅把破块额外惩罚替换为指定值（玩家工具/状态快照保持不变）。 */
+    public CalculationContext withBreakBlockAdditionalPenalty(double penalty) {
+        PathingOptions changed = this.options.withBreakBlockAdditionalPenalty(penalty);
+        return changed == this.options ? this
+                : new CalculationContext(changed, this.playerState, this.protectedBlocks,
+                        this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+    }
+
+    /** 复制一份上下文，仅覆盖是否允许陆地/跑酷疾跑。 */
+    public CalculationContext withAllowSprint(boolean allowSprint) {
+        PathingOptions changed = this.options.withAllowSprint(allowSprint);
+        return changed == this.options ? this
+                : new CalculationContext(changed, this.playerState, this.protectedBlocks,
+                        this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+    }
+
+    /** 复制一份上下文，仅覆盖是否允许水中游泳疾跑。 */
+    public CalculationContext withAllowSwimSprint(boolean allowSwimSprint) {
+        PathingOptions changed = this.options.withAllowSwimSprint(allowSwimSprint);
+        return changed == this.options ? this
+                : new CalculationContext(changed, this.playerState, this.protectedBlocks,
+                        this.failedMoves, this.swimStalls, this.placeBlocked, this.builderRules);
+    }
+
     /** 冻结的配置快照。 */
     public PathingOptions options() {
         return this.options;
@@ -89,16 +397,6 @@ public final class CalculationContext {
     /** 冻结的移动偏好权重（0 禁用、10 最高）。 */
     public MovementWeights weights() {
         return this.options.weights();
-    }
-
-    /** 冻结的玩家状态快照。 */
-    public PlayerStateSnapshot playerState() {
-        return this.playerState;
-    }
-
-    /** 冻结的工具集。 */
-    public FrozenToolSet toolSet() {
-        return this.playerState.toolSet();
     }
 
     // ------------------------------------------------------------------
@@ -153,6 +451,10 @@ public final class CalculationContext {
         return this.options.allowSwimming();
     }
 
+    public boolean allowSwimSprint() {
+        return this.options.allowSwimSprint();
+    }
+
     public boolean allowWaterBucketFall() {
         return this.options.allowWaterBucketFall();
     }
@@ -186,11 +488,6 @@ public final class CalculationContext {
         return this.options.weights().placeExtraCost();
     }
 
-    /** 跑酷权重带来的额外代价（tick）；权重禁用时返回 {@link ActionCosts#COST_INF}。 */
-    public double parkourPenalty(int distance) {
-        return this.options.weights().parkourExtraCost(distance);
-    }
-
     public double placeBucketCost() {
         return this.options.placeBlockCost();
     }
@@ -212,19 +509,19 @@ public final class CalculationContext {
         return this.options.allowSprint() && this.playerState.foodLevel() > 6;
     }
 
+    /** 是否允许游泳/涉水（只看 allowSwimming 与饥饿值，不再依赖陆地疾跑开关）。 */
+    public boolean canSwim() {
+        return this.options.allowSwimming() && this.playerState.foodLevel() > 6;
+    }
+
+    /** 是否允许水中游泳疾跑（快速游泳/水中冲刺）。 */
+    public boolean canSwimSprint() {
+        return this.canSwim() && this.options.allowSwimSprint();
+    }
+
     /** 是否允许放置（配置允许放置 && 快捷栏/副手有可放置方块）。 */
     public boolean hasThrowaway() {
         return this.options.allowPlace() && this.playerState.hasThrowaway();
-    }
-
-    /** 冻结时快捷栏 0..8 + 副手的可放置方块总数（与执行器 {@code ensureBlockInHand} 范围一致）。 */
-    public int throwawayCount() {
-        return this.playerState.throwawayCount();
-    }
-
-    /** 任意背包格是否有水桶（仅信息用途）。 */
-    public boolean hasWaterBucket() {
-        return this.playerState.hasWaterBucketInInventory();
     }
 
     /** 快捷栏/副手是否有水桶（可立即选中）。 */
@@ -239,38 +536,12 @@ public final class CalculationContext {
                 && this.playerState.hasWaterBucketInHotbar();
     }
 
-    /** 是否下界维度（禁用水桶落地）。 */
-    public boolean isInNether() {
-        return this.playerState.inNether();
-    }
-
-    /** 冻结时的饥饿值。 */
-    public int foodLevel() {
-        return this.playerState.foodLevel();
-    }
-
     // ------------------------------------------------------------------
     // 附魔
     // ------------------------------------------------------------------
 
-    public int frostWalkerLevel() {
-        return this.playerState.frostWalkerLevel();
-    }
-
-    public boolean hasFrostWalker() {
-        return this.playerState.frostWalkerLevel() > 0;
-    }
-
     public int aquaAffinityLevel() {
         return this.playerState.aquaAffinityLevel();
-    }
-
-    public boolean hasAquaAffinity() {
-        return this.playerState.aquaAffinityLevel() > 0;
-    }
-
-    public int respirationLevel() {
-        return this.playerState.respirationLevel();
     }
 
     // ------------------------------------------------------------------
@@ -289,11 +560,39 @@ public final class CalculationContext {
                 || !this.options.weights().placeEnabled()) {
             return ActionCosts.COST_INF;
         }
-        double cost = this.options.placeBlockCost() + this.options.weights().placeExtraCost();
-        if (!Double.isFinite(cost) || cost <= 0.0D || cost >= ActionCosts.COST_INF) {
+        return placingCostForCell(x, y, z);
+    }
+
+    private double placingCostForCell(int x, int y, int z) {
+        double base = this.options.placeBlockCost() + this.options.weights().placeExtraCost();
+        if (!Double.isFinite(base) || base <= 0.0D || base >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
         }
-        return cost;
+        long cell = BlockPos.asLong(x, y, z);
+        if (this.builderRules != null) {
+            BuilderRules r = this.builderRules;
+            if (r.isAllowedThrowaway(cell)) {
+                return base;
+            }
+            if (r.isLedgerDetour(cell) || r.isLedgerSolid(cell)) {
+                return ActionCosts.COST_INF;
+            }
+            if (r.isBlueprintPlaceable(cell) && !r.isAimed(cell)) {
+                // 符合蓝图且 aimProof 的目标格：搜索层视为近免费（保留极小正数，避免被 <=0 当作不可放置哨兵），
+                // 执行器会挑选目标物品。
+                return 0.01D;
+            }
+            if (r.isBlueprintAir(cell)) {
+                // 蓝图要求空气：允许临时垫脚，但要付出以后拆掉的更高成本（参考 ×2）。
+                double cost = base * 2.0D;
+                return Double.isFinite(cost) && cost < ActionCosts.COST_INF ? cost : ActionCosts.COST_INF;
+            }
+            return r.isPlaceForbidden(cell) ? ActionCosts.COST_INF : base;
+        }
+        if (!this.placeBlocked.isEmpty() && this.placeBlocked.contains(cell)) {
+            return ActionCosts.COST_INF;
+        }
+        return base;
     }
 
     /**
@@ -313,30 +612,19 @@ public final class CalculationContext {
         if (!fluidSource && fluidFlowing && !this.options.allowPlaceInFluidsFlow()) {
             return ActionCosts.COST_INF;
         }
-        double cost = this.options.placeBlockCost() + this.options.weights().placeExtraCost();
-        if (!Double.isFinite(cost) || cost <= 0.0D || cost >= ActionCosts.COST_INF) {
-            return ActionCosts.COST_INF;
-        }
-        return cost;
+        return placingCostForCell(x, y, z);
     }
 
     /**
-     * 用只读世界视图判断放置代价：视图能区分的只有“是否水格”，因此把水格按流动流体处理
-     * （默认 {@code allowPlaceInFluidsFlow = true} 时不会拒绝，行为与旧版一致）。
+     * 用只读世界视图判断放置代价：补齐水/熔岩流体与源/流动流体判断。
+     * 视图若不支持熔岩/源信息则默认按水=流动流体、熔岩=false 的保守旧行为处理。
      */
     public double costOfPlacingAt(PathWorldView world, int x, int y, int z) {
         boolean water = world != null && world.isWater(x, y, z);
-        return costOfPlacingAt(x, y, z, false, water);
-    }
-
-    /** {@link #costOfPlacingAt(int, int, int)} 的布尔形式。 */
-    public boolean canPlaceBlock(int x, int y, int z) {
-        return costOfPlacingAt(x, y, z) < ActionCosts.COST_INF;
-    }
-
-    /** {@link #costOfPlacingAt(PathWorldView, int, int, int)} 的布尔形式。 */
-    public boolean canPlaceBlock(PathWorldView world, int x, int y, int z) {
-        return costOfPlacingAt(world, x, y, z) < ActionCosts.COST_INF;
+        boolean lava = world != null && world.isLava(x, y, z);
+        boolean source = world != null && world.isFluidSource(x, y, z);
+        boolean fluid = water || lava;
+        return costOfPlacingAt(x, y, z, fluid && source, fluid && !source);
     }
 
     // ------------------------------------------------------------------
@@ -344,16 +632,37 @@ public final class CalculationContext {
     // ------------------------------------------------------------------
 
     /**
-     * 挖掉给定方块状态的物理耗时（tick，含工具/附魔/硬度），不检查 {@code allowBreak}；
-     * 不可破坏（硬度 &lt; 0）返回 {@code -1}。
+     * 把 {@link FrozenToolSet#miningTicks} 的 {@code ceil(1/delta)} 对齐 Soprano 的整 tick 计时：
+     * 进度不足一 tick 就破完的瞬时破坏仍是 1 tick；其余 {@code ceil(T) + 1}（起手点击占用一 tick，
+     * 这一 tick 不产生破坏进度，见 Soprano {@code MovementHelper.getMiningDurationTicks0}）。
      */
-    public double miningDurationTicks(BlockState state) {
-        return miningDurationTicks(state, false);
+    private static double alignWholeBreakTicks(double ticks) {
+        if (!Double.isFinite(ticks) || ticks <= 0.0D) {
+            return ticks < 0.0D ? -1.0D : ticks;
+        }
+        if (ticks <= 1.0D) {
+            return 1.0D;
+        }
+        return ticks + 1.0D;
     }
 
     /**
-     * 同上；{@code underwater} 为真且无水下速掘（Aqua Affinity）时按原版增加 5 倍耗时。
-     * 只依赖冻结的工具集与方块状态，不访问世界/玩家。
+     * 多 tick 破坏后等待开始下一格的闲置 tick 数（Soprano {@code breakIdleTicks = blockBreakSpeed - 1}，
+     * 原版默认 blockBreakSpeed=6 → 5 tick）。
+     */
+    public double breakIdleTicks() {
+        return ActionCosts.BREAK_IDLE_TICKS;
+    }
+
+    /** 多 tick 破坏（非瞬破）才会产生破坏后等待。 */
+    private static boolean isMultiTickBreak(double wholeTicks) {
+        return wholeTicks > 1.5D;
+    }
+
+    /**
+     * 挖掉给定方块状态的物理耗时（tick，含工具/附魔/硬度），不检查 {@code allowBreak}；
+     * 不可破坏（硬度 &lt; 0）返回 {@code -1}；{@code underwater} 为真且无水下速掘（Aqua Affinity）
+     * 时按原版增加 5 倍耗时。只依赖冻结的工具集与方块状态，不访问世界/玩家。
      */
     public double miningDurationTicks(BlockState state, boolean underwater) {
         if (state == null) {
@@ -361,14 +670,11 @@ public final class CalculationContext {
         }
         double ticks = this.playerState.toolSet().miningTicks(state, underwater,
                 this.playerState.aquaAffinityLevel() > 0);
-        if (!Double.isFinite(ticks) || ticks <= 0.0D) {
-            return ticks < 0.0D ? -1.0D : ticks;
-        }
-        return ticks;
+        return alignWholeBreakTicks(ticks);
     }
 
     /**
-     * 挖掉给定方块状态的总 A* 代价（{@link #miningDurationTicks(BlockState)} + 额外惩罚）；
+     * 挖掉给定方块状态的总 A* 代价（{@link #miningDurationTicks(BlockState, boolean)} + 额外惩罚）；
      * 不允许挖掘或不可破坏时返回 {@link ActionCosts#COST_INF}。
      */
     public double breakCostAt(BlockState state) {
@@ -377,18 +683,59 @@ public final class CalculationContext {
 
     /** 同上，可指定是否处于水下（影响 Aqua Affinity 的水下 5 倍惩罚）。 */
     public double breakCostAt(BlockState state, boolean underwater) {
+        return breakCostAt(state, 0, 0, 0, underwater, false);
+    }
+
+    /** 带坐标的破块代价：叠加建筑施工逐格倍率（脚手架 ×1000、正确蓝图块 ×10，而非 INF）。 */
+    public double breakCostAt(BlockState state, int x, int y, int z) {
+        return breakCostAt(state, x, y, z, false, true);
+    }
+
+    private double breakCostAt(BlockState state, int x, int y, int z, boolean underwater, boolean applyCellRules) {
         if (!this.options.allowBreak()) {
+            return ActionCosts.COST_INF;
+        }
+        if (applyCellRules && this.isProtectedBlock(x, y, z)) {
             return ActionCosts.COST_INF;
         }
         double ticks = miningDurationTicks(state, underwater);
         if (!Double.isFinite(ticks) || ticks < 0.0D || ticks >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
         }
-        double total = ticks + this.options.breakBlockAdditionalPenalty();
+        double penalty = this.options.breakBlockAdditionalPenalty();
+        if (!Double.isFinite(penalty) || penalty < 0.0D) {
+            penalty = 0.0D;
+        }
+        // Soprano：整 tick 破坏耗时 + 额外惩罚（tiebreaker），多 tick 破坏再加破坏后等待。
+        double total = ticks + penalty;
+        if (isMultiTickBreak(ticks)) {
+            total += ActionCosts.BREAK_IDLE_TICKS;
+        }
+        if (applyCellRules) {
+            total *= breakCostMultiplierAt(x, y, z);
+        }
         if (!Double.isFinite(total) || total <= 0.0D || total >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
         }
         return total;
+    }
+
+    /**
+     * 建筑逐格破块倍率：保留脚手架/Keep（账本 kept）与正确蓝图目标不再直接 INF，
+     * 而是高倍率（1000 / 10），允许被困时应急拆开，同时搜索会强烈绕行。
+     */
+    public double breakCostMultiplierAt(int x, int y, int z) {
+        if (this.builderRules == null) {
+            return 1.0D;
+        }
+        long cell = BlockPos.asLong(x, y, z);
+        if (this.builderRules.isKeptScaffold(cell)) {
+            return 1000.0D;
+        }
+        if (this.builderRules.isBlueprintCorrect(cell)) {
+            return 10.0D;
+        }
+        return 1.0D;
     }
 
     /**
@@ -401,6 +748,10 @@ public final class CalculationContext {
         if (!this.options.allowBreak() || world == null) {
             return ActionCosts.COST_INF;
         }
+        if (this.isProtectedBlock(x, y, z)) {
+            // 已经按蓝图正确放置且朝向匹配的方块基本不可挖：只有先放错/放反（不在保护集合）才允许拆除。
+            return ActionCosts.COST_INF;
+        }
         double base = world.getBreakCost(x, y, z);
         if (!Double.isFinite(base) || base <= 0.0D || base >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
@@ -409,19 +760,17 @@ public final class CalculationContext {
         if (!Double.isFinite(penalty) || penalty < 0.0D) {
             penalty = 0.0D;
         }
-        double total = base + penalty;
+        // 世界视图的 getBreakCost（PathBlockRules）给的是 ceil(1/delta) + 切换/耐久/掉落等附加项；
+        // 对齐 Soprano：非瞬破再加起手点击 1 tick 与破坏后等待 5 tick。瞬破（1 tick + 掉落附加）保持不变。
+        double adjustedBase = base;
+        if (base > ActionCosts.BREAK_DROP_COST + 1.0D + 1.0E-6D) {
+            adjustedBase += 1.0D + ActionCosts.BREAK_IDLE_TICKS;
+        }
+        double total = (adjustedBase + penalty) * breakCostMultiplierAt(x, y, z);
         if (!Double.isFinite(total) || total <= 0.0D || total >= ActionCosts.COST_INF) {
             return ActionCosts.COST_INF;
         }
         return total;
-    }
-
-    /** 对应 Baritone {@code breakCostMultiplierAt}：允许挖掘返回 1.0，否则 {@link ActionCosts#COST_INF}。 */
-    public double breakCostMultiplierAt(PathWorldView world, int x, int y, int z) {
-        if (!this.options.allowBreak() || world == null) {
-            return ActionCosts.COST_INF;
-        }
-        return 1.0D;
     }
 
     // ------------------------------------------------------------------
@@ -430,21 +779,56 @@ public final class CalculationContext {
 
     /**
      * 水中每格移动耗时（tick）：允许游泳且可疾跑时为 {@link ActionCosts#SWIM_ONE_BLOCK_COST}（速泳），
-     * 否则为 {@link ActionCosts#WATER_ONE_BLOCK_COST}（涉水/水底走）。
-     * 本模组未捕获 1.21.1 的水下移动效率属性，未做进一步混合。
+     * 否则为 {@link ActionCosts#WALK_ONE_IN_WATER_COST}（涉水/水底走，1.96 m/s 的步行速度）。
+     * 本模组未捕获 1.21.1 的水下移动效率属性（深海探索者），未做进一步混合。
      */
     public double waterWalkSpeed(boolean fastSwimming) {
-        return fastSwimming ? ActionCosts.SWIM_ONE_BLOCK_COST : ActionCosts.WATER_ONE_BLOCK_COST;
+        return fastSwimming ? ActionCosts.SWIM_ONE_BLOCK_COST : ActionCosts.WALK_ONE_IN_WATER_COST;
     }
 
-    /** 按当前冻结的允许游泳/疾跑状态取水中每格耗时。 */
+    /** 按当前冻结的允许游泳/水中疾跑状态取水中每格耗时。 */
     public double waterWalkSpeed() {
-        return waterWalkSpeed(this.options.allowSwimming() && canSprint());
+        return waterWalkSpeed(this.canSwimSprint());
     }
 
-    /** 灵魂沙上的行走速度倍率（原版约 0.4；&lt; 1 表示减速）。 */
-    public double soulSandSpeedFactor() {
-        return this.options.soulSandSpeedFactor();
+    /**
+     * 灵魂沙上步行一格耗时（未做启发式下限夹取，对应 Soprano
+     * {@code CalculationContext.soulSandWalkCost(int)}）：无灵魂疾行时约 7.976 tick/格（58% 速度）；
+     * 有灵魂疾行附魔时减去减速并叠加行走速度加成（1 级约 1.405× 步行速度）。
+     */
+    public static double soulSandWalkCost(int soulSpeedLevel) {
+        if (soulSpeedLevel <= 0) {
+            return ActionCosts.WALK_ONE_OVER_SOUL_SAND_COST;
+        }
+        return ActionCosts.WALK_ONE_BLOCK_COST
+                / (1.0D + (0.0405D + 0.0105D * (soulSpeedLevel - 1)) / 0.1D);
+    }
+
+    /**
+     * 当前冻结玩家状态下的灵魂沙步行一格耗时：与 Soprano 一样，把结果夹在
+     * {@code costHeuristic / SPRINT_MULTIPLIER} 之上，避免灵魂疾行让移动低于启发式；
+     * 默认参数下 1 级及以上灵魂疾行等价于普通步行（{@link ActionCosts#WALK_ONE_BLOCK_COST}）。
+     */
+    public double soulSandWalkCost() {
+        double raw = soulSandWalkCost(this.playerState.soulSpeedLevel());
+        double floor = ActionCosts.COST_HEURISTIC / ActionCosts.SPRINT_MULTIPLIER;
+        return Math.max(raw, floor);
+    }
+
+    /** 摔落 {@code blocks} 格造成的伤害（半颗心，Soprano {@code ExperimentalMovement.fallDamage}）。 */
+    public static int fallDamage(int blocksFallen) {
+        return Math.max(0, blocksFallen - ActionCosts.SAFE_FALL_DISTANCE);
+    }
+
+    /** 摔落伤害是否可承受（Soprano {@code canAffordFall}：结算后至少保留 minHealth）。 */
+    public static boolean canAffordFall(double health, double damage, double minHealth) {
+        return health - damage >= minHealth;
+    }
+
+    /** 用当前冻结生命值判断能否承受一次 {@code blocksFallen} 格的地面坠落（至少留 1 点生命）。 */
+    public boolean canAffordFall(int blocksFallen) {
+        int damage = fallDamage(blocksFallen);
+        return damage <= 0 || canAffordFall(this.playerState.health(), damage, 1.0D);
     }
 
     @Override
@@ -457,6 +841,8 @@ public final class CalculationContext {
                 + ", allowParkour=" + this.options.allowParkour()
                 + ", allowParkourPlace=" + this.options.allowParkourPlace()
                 + ", allowSwimming=" + this.options.allowSwimming()
+                + ", allowSwimSprint=" + this.options.allowSwimSprint()
+                + ", canSwimSprint=" + canSwimSprint()
                 + ", hasThrowaway=" + this.playerState.hasThrowaway()
                 + ", throwawayCount=" + this.playerState.throwawayCount()
                 + ", hasWaterBucket=" + this.playerState.hasWaterBucketInInventory()
@@ -464,6 +850,8 @@ public final class CalculationContext {
                 + ", canWaterBucketFall=" + canWaterBucketFall()
                 + ", inNether=" + this.playerState.inNether()
                 + ", food=" + this.playerState.foodLevel()
+                + ", health=" + this.playerState.health()
+                + ", soulSpeed=" + this.playerState.soulSpeedLevel()
                 + ", frostWalker=" + this.playerState.frostWalkerLevel()
                 + ", aquaAffinity=" + this.playerState.aquaAffinityLevel()
                 + ", respiration=" + this.playerState.respirationLevel()

@@ -39,7 +39,12 @@ public final class MineScanner {
     private long scanned;
     private long total;
     private boolean done;
+    private boolean skippedUnloaded;
     private final int maxFound;
+    private int originX;
+    private int originY;
+    private int originZ;
+    private boolean originSet;
 
     public MineScanner(MineArea area, MineFilter filter, int maxFound) {
         this.area = area;
@@ -69,11 +74,13 @@ public final class MineScanner {
         int count = 0;
         while (this.taskIndex < this.tasks.size()) {
             if (this.found.size() >= this.maxFound) {
-                this.done = true;
+                // 本批已够 maxFound：只暂停输出，不把扫描标记为完成；
+                // 调用方 drainFound() 后下一 tick 会从当前游标继续，保证区域能被完整扫完。
                 return count;
             }
             SectionTask task = this.tasks.get(this.taskIndex);
             if (!world.getChunkManager().isChunkLoaded(task.chunkX(), task.chunkZ())) {
+                this.skippedUnloaded = true;
                 advanceTask();
                 if (count >= limit || System.nanoTime() >= deadline) {
                     break;
@@ -118,7 +125,6 @@ public final class MineScanner {
                     advanceTask();
                 }
                 if (this.found.size() >= this.maxFound) {
-                    this.done = true;
                     return count;
                 }
                 if (count >= limit || ((count & 63) == 0 && System.nanoTime() >= deadline)) {
@@ -157,6 +163,21 @@ public final class MineScanner {
         this.cursorActive = false;
     }
 
+    /**
+     * 设置扫描起点（玩家当前位置）：区块任务按到该点的水平距离由近到远排序，
+     * 区块内 section 按到该点 Y 的竖直距离由近到远排序（对齐 Baritone FasterWorldScanner 的
+     * 环状从近到远 + section-1/section/section+1 顺序）。
+     */
+    public void setOrigin(BlockPos origin) {
+        if (this.originSet || this.tasks != null || origin == null) {
+            return;
+        }
+        this.originX = origin.getX();
+        this.originY = origin.getY();
+        this.originZ = origin.getZ();
+        this.originSet = true;
+    }
+
     private void ensureTasks(ClientWorld world) {
         if (this.tasks != null) {
             return;
@@ -169,31 +190,63 @@ public final class MineScanner {
         int maxChunkZ = this.area.maxZ() >> 4;
         int bottomY = world.getBottomY();
         int sectionCount = Math.max(1, world.getHeight() / 16);
+        BlockPos center = this.area.center();
+        final int ox = this.originSet ? this.originX : center.getX();
+        final int oy = this.originSet ? this.originY : this.area.maxY();
+        final int oz = this.originSet ? this.originZ : center.getZ();
+        List<int[]> chunkCoords = new ArrayList<>();
         for (int cx = minChunkX; cx <= maxChunkX; cx++) {
             for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
-                int baseX = cx << 4;
-                int baseZ = cz << 4;
-                int localMinX = Math.max(0, this.area.minX() - baseX);
-                int localMaxX = Math.min(15, this.area.maxX() - baseX);
-                int localMinZ = Math.max(0, this.area.minZ() - baseZ);
-                int localMaxZ = Math.min(15, this.area.maxZ() - baseZ);
-                for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
-                    int sectionBottom = bottomY + sectionIndex * 16;
-                    int sectionTop = sectionBottom + 15;
-                    if (sectionTop < this.area.minY() || sectionBottom > this.area.maxY()) {
-                        continue;
-                    }
-                    int localMinY = Math.max(0, this.area.minY() - sectionBottom);
-                    int localMaxY = Math.min(15, this.area.maxY() - sectionBottom);
-                    if (localMinX > localMaxX || localMinZ > localMaxZ || localMinY > localMaxY) {
-                        continue;
-                    }
-                    built.add(new SectionTask(cx, cz, sectionIndex, sectionBottom,
-                            localMinX, localMinY, localMinZ, localMaxX, localMaxY, localMaxZ));
-                    taskVolume += (long) (localMaxX - localMinX + 1)
-                            * (localMaxY - localMinY + 1)
-                            * (localMaxZ - localMinZ + 1);
+                chunkCoords.add(new int[]{cx, cz});
+            }
+        }
+        chunkCoords.sort((a, b) -> {
+            long dax = ((long) (a[0] << 4) + 8) - ox;
+            long daz = ((long) (a[1] << 4) + 8) - oz;
+            long dbx = ((long) (b[0] << 4) + 8) - ox;
+            long dbz = ((long) (b[1] << 4) + 8) - oz;
+            return Long.compare(dax * dax + daz * daz, dbx * dbx + dbz * dbz);
+        });
+        for (int[] chunkCoord : chunkCoords) {
+            int cx = chunkCoord[0];
+            int cz = chunkCoord[1];
+            int baseX = cx << 4;
+            int baseZ = cz << 4;
+            int localMinX = Math.max(0, this.area.minX() - baseX);
+            int localMaxX = Math.min(15, this.area.maxX() - baseX);
+            int localMinZ = Math.max(0, this.area.minZ() - baseZ);
+            int localMaxZ = Math.min(15, this.area.maxZ() - baseZ);
+            if (localMinX > localMaxX || localMinZ > localMaxZ) {
+                continue;
+            }
+            List<Integer> sectionIndices = new ArrayList<>();
+            for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
+                int sectionBottom = bottomY + sectionIndex * 16;
+                int sectionTop = sectionBottom + 15;
+                if (sectionTop < this.area.minY() || sectionBottom > this.area.maxY()) {
+                    continue;
                 }
+                sectionIndices.add(sectionIndex);
+            }
+            sectionIndices.sort((a, b) -> {
+                int ay = bottomY + a * 16 + 8;
+                int by = bottomY + b * 16 + 8;
+                int da = Math.abs(ay - oy);
+                int db = Math.abs(by - oy);
+                return Integer.compare(da, db);
+            });
+            for (int sectionIndex : sectionIndices) {
+                int sectionBottom = bottomY + sectionIndex * 16;
+                int localMinY = Math.max(0, this.area.minY() - sectionBottom);
+                int localMaxY = Math.min(15, this.area.maxY() - sectionBottom);
+                if (localMinY > localMaxY) {
+                    continue;
+                }
+                built.add(new SectionTask(cx, cz, sectionIndex, sectionBottom,
+                        localMinX, localMinY, localMinZ, localMaxX, localMaxY, localMaxZ));
+                taskVolume += (long) (localMaxX - localMinX + 1)
+                        * (localMaxY - localMinY + 1)
+                        * (localMaxZ - localMinZ + 1);
             }
         }
         this.tasks = built;
@@ -208,9 +261,15 @@ public final class MineScanner {
         this.tasks = null;
         this.taskIndex = 0;
         this.cursorActive = false;
+        this.skippedUnloaded = false;
         this.scanned = 0;
         this.total = Math.max(0L, this.area.volume());
         this.done = this.total == 0L;
+    }
+
+    /** 上一轮是否因区块未加载而跳过了任务（下一轮重试）。 */
+    public boolean hasSkippedUnloaded() {
+        return this.skippedUnloaded;
     }
 
     /** 取走并清空本次新发现的目标列表。 */
